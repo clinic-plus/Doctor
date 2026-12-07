@@ -82,8 +82,8 @@ label{display:block;font-size:12px;color:var(--mut);margin:9px 0 3px;font-weight
 .msg{padding:9px 12px;border-radius:10px;margin:8px 0;font-size:13px;font-weight:700}
 #err{position:fixed;left:0;right:0;bottom:58px;z-index:41;display:flex;justify-content:center;pointer-events:none;padding:0 12px}
 #err .msg{pointer-events:auto;margin:0;box-shadow:0 4px 16px rgba(0,0,0,.18)}
-#pend{position:fixed;left:0;right:0;bottom:12px;z-index:40;display:flex;justify-content:center;pointer-events:none;padding:0 12px}
-#pend .msg{pointer-events:auto;margin:0;box-shadow:0 4px 16px rgba(0,0,0,.18)}
+#pend .msg{margin:8px 0 0}
+#list{padding-bottom:90px}
 .hchips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px}.hchip{padding:4px 10px;border-radius:999px;border:1.5px solid #cfdad4;background:#f3f7f5;font-size:12.5px;font-weight:700;cursor:pointer;user-select:none}.hchip.on{background:var(--pri,#2f6b4f);border-color:var(--pri,#2f6b4f);color:#fff}
 .fchk{display:flex;gap:8px;align-items:center;margin:6px 0;font-weight:700}.fchk input{width:auto}
 .msg.e{background:var(--bad-bg);color:var(--bad)}.msg.s{background:var(--ok-bg);color:var(--ok)}.msg.w{background:var(--warn-bg);color:var(--warn)}
@@ -138,8 +138,7 @@ label{display:block;font-size:12px;color:var(--mut);margin:9px 0 3px;font-weight
       <input id="q" placeholder="🔍 بحث بالاسم أو الهاتف أو ID..." style="margin-top:8px">
       <div class="mut" id="dayInfo" style="margin-top:6px"></div>
     </div>
-    <div id="pend"></div>
-    <div id="err"></div>
+        <div id="err"></div>
     <div id="list"></div>
   </section>
 </main>
@@ -360,7 +359,7 @@ async function loadStatus() {
   } catch (e) { devOnline = false; }
   if (devHook) devHook();
   $("dev").className = "dev " + (devOnline ? "on" : "off");
-  $("dev").textContent = devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 جهاز الطبيب غير متصل — الطلبات تنتظر";
+  $("dev").textContent = (devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 جهاز الطبيب غير متصل — الطلبات تنتظر") + (window.pendN ? ` · ⏳ ${window.pendN}` : "");
   renderPend();
 }
 
@@ -426,7 +425,8 @@ async function send(kind, appt, payload, label) {
 }
 function renderPend() {
   const n = new Set([...pendCmds.map(c => c.id), ...Object.keys(pending)]).size;
-  $("pend").innerHTML = n ? `<div class="msg w">⏳ ${n} طلب بانتظار التنفيذ على جهاز الطبيب${devOnline ? "" : " — الجهاز غير متصل حاليًا، وسيُنفَّذ أول ما يفتح"}</div>` : "";
+  window.pendN = n;   // العدد يظهر بشريط الحالة العلوي بدل شريط يزيح القائمة
+  const dv = $("dev"); if (dv) dv.textContent = (devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 جهاز الطبيب غير متصل — الطلبات تنتظر") + (n ? ` · ⏳ ${n}` : "");
 }
 let polling = false;
 async function pollCmds() {
