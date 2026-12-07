@@ -55,9 +55,9 @@ html,body{max-width:100%;overflow-x:hidden}
 input,select,textarea{min-width:0;max-width:100%}
 input[type=date],input[type=time]{-webkit-appearance:none;appearance:none;min-height:44px;display:block}
 :host{display:block;margin:0;background:var(--bg);color:var(--txt);font-family:Tahoma,"Segoe UI",system-ui,sans-serif;font-size:15px;padding-bottom:calc(env(safe-area-inset-bottom,0px) + 70px)}
-header{background:#fff;border-bottom:1px solid var(--line);padding:calc(10px + env(safe-area-inset-top,0px)) 14px 10px;display:flex;align-items:center;gap:8px;position:sticky;top:0;z-index:6}
-header h1{font-size:15px;margin:0;color:var(--pri-d);flex:1}
-.dev{font-size:12px;font-weight:700;border-radius:12px;padding:3px 10px}
+header{background:#fff;border-bottom:1px solid var(--line);padding:calc(10px + env(safe-area-inset-top,0px)) 14px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;position:sticky;top:0;z-index:6}
+header h1{font-size:15px;margin:0;color:var(--pri-d);flex:1 1 100%}
+.dev{font-size:12px;font-weight:700;border-radius:12px;padding:5px 10px;white-space:nowrap;flex:1;text-align:center}
 .dev.on{background:var(--ok-bg);color:var(--ok)}.dev.off{background:var(--bad-bg);color:var(--bad)}
 main{max-width:640px;margin:0 auto;padding:12px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:9px}
@@ -359,7 +359,7 @@ async function loadStatus() {
   } catch (e) { devOnline = false; }
   if (devHook) devHook();
   $("dev").className = "dev " + (devOnline ? "on" : "off");
-  $("dev").textContent = (devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 جهاز الطبيب غير متصل — الطلبات تنتظر") + (window.pendN ? ` · ⏳ ${window.pendN}` : "");
+  $("dev").textContent = (devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 الطبيب غير متصل — الطلبات تنتظر") + (window.pendN ? ` · ⏳ ${window.pendN}` : "");
   renderPend();
 }
 
@@ -426,7 +426,7 @@ async function send(kind, appt, payload, label) {
 function renderPend() {
   const n = new Set([...pendCmds.map(c => c.id), ...Object.keys(pending)]).size;
   window.pendN = n;   // العدد يظهر بشريط الحالة العلوي بدل شريط يزيح القائمة
-  const dv = $("dev"); if (dv) dv.textContent = (devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 جهاز الطبيب غير متصل — الطلبات تنتظر") + (n ? ` · ⏳ ${n}` : "");
+  const dv = $("dev"); if (dv) dv.textContent = (devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 الطبيب غير متصل — الطلبات تنتظر") + (n ? ` · ⏳ ${n}` : "");
 }
 let polling = false;
 async function pollCmds() {
