@@ -233,6 +233,12 @@ label{display:block;font-size:12px;color:var(--mut);margin:9px 0 3px;font-weight
 .empty{text-align:center;color:var(--mut);padding:34px 10px}
 .msg{padding:9px 12px;border-radius:10px;margin:8px 0;font-size:13px;font-weight:700}
 .msg.e{background:var(--bad-bg);color:var(--bad)}.msg.s{background:var(--ok-bg);color:var(--ok)}.msg.w{background:var(--warn-bg);color:var(--warn)}
+/* رسائل الحالة («بانتظار الطبيب» والنتائج) تطفو أسفل الشاشة بدل أن تدفع القائمة للأسفل وتُرجعها للأعلى */
+.float{position:fixed;inset-inline:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 78px);z-index:6;pointer-events:none;max-width:616px;margin:0 auto}
+.float .msg{box-shadow:0 4px 14px rgba(14,59,133,.22);margin:6px 0}
+.float:empty{display:none}
+.dev{white-space:nowrap}
+header h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 
 .hidden{display:none!important}
 .fab{position:fixed;inset-inline-start:16px;bottom:calc(env(safe-area-inset-bottom,0px) + 16px);z-index:7;border-radius:28px;padding:14px 20px;font-size:15px;box-shadow:0 4px 14px rgba(14,59,133,.3)}
@@ -275,8 +281,7 @@ label{display:block;font-size:12px;color:var(--mut);margin:9px 0 3px;font-weight
       <input id="q" placeholder="🔍 بحث بالاسم أو الهاتف..." style="margin-top:8px">
       <div class="mut" id="dayInfo" style="margin-top:6px"></div>
     </div>
-    <div id="pend"></div>
-    <div id="err"></div>
+    <div class="float"><div id="pend"></div><div id="err"></div></div>
     <div id="list"></div>
   </section>
 </main>
@@ -623,17 +628,18 @@ function mountSecretary(root, me) {
 async function refreshAll() { await loadPending(); await Promise.all([loadStatus(), loadDay()]); }
 // حجوزاتي وتعديلاتي التي لم يستلمها جهاز الطبيب بعد (تظهر كبطاقات عادية، وأقدر أعدّلها أو ألغيها)
 async function loadPending() {
-  try { pendCmds = await api("GET", "appt_commands?select=id,appt_id,payload,created_at&kind=eq.save&done_at=is.null&order=created_at.asc"); } catch (e) {}
+  try { pendCmds = await api("GET", "appt_commands?select=id,kind,appt_id,payload,created_at&kind=in.(save,checkin,queue)&done_at=is.null&order=created_at.asc"); } catch (e) {}
   renderPend();
 }
 const OVERLAY = {name: "patient_name", date: "appt_date", time: "appt_time", phone: "phone", age: "age", address: "address", fee: "fee", is_free: "is_free", status: "status"};
 function withPending(a) {
-  const ps = pendCmds.filter(c => c.appt_id === a.id); if (!ps.length) return a;
+  const ps = pendCmds.filter(c => c.kind === "save" && c.appt_id === a.id); if (!ps.length) return a;
   const o = {...a}; for (const c of ps) for (const k in (c.payload || {})) if (OVERLAY[k]) o[OVERLAY[k]] = c.payload[k];
   return o;
 }
 const getItem = id => { const a = items.find(x => x.id === id); return a ? withPending(a) : null; };
-const pendAsAppt = c => { const p = c.payload || {}; return {id: null, patient_name: p.name || "", appt_date: p.date || day, appt_time: p.time || "", phone: p.phone || "", age: p.age || "", address: p.address || "", fee: p.fee || 0, is_free: !!p.is_free}; };
+const isNewPend = c => c.kind === "save" && (!c.appt_id || !!(c.payload || {}).new);
+const pendAsAppt = c => { const p = c.payload || {}; return {id: c.appt_id || null, patient_name: p.name || "", appt_date: p.date || day, appt_time: p.time || "", phone: p.phone || "", age: p.age || "", address: p.address || "", fee: p.fee || 0, is_free: !!p.is_free}; };
 
 async function loadStatus() {
   try {
@@ -664,23 +670,34 @@ function render() {
   const match = (n, ph) => !q || String(n || "").toLowerCase().includes(q) || String(ph || "").includes(q);
   const busyIds = new Set(Object.values(pending).map(p => p.appt).filter(Boolean));
   const mir = items.map(withPending).filter(a => match(a.patient_name, a.phone)).map(a => ({k: "m", a, t: a.appt_time || ""}));
-  const pn = pendCmds.filter(c => !c.appt_id && (c.payload || {}).date === day && match(c.payload.name, c.payload.phone)).map(c => ({k: "p", c, t: (c.payload || {}).time || ""}));
+  const mirIds = new Set(items.map(x => x.id));
+  const newPend = pendCmds.filter(c => isNewPend(c) && !(c.appt_id && mirIds.has(c.appt_id)));   // حجز لم يصل الطبيب بعد (ولم يظهر بالمرآة)
+  const pn = newPend.filter(c => (c.payload || {}).date === day && match(c.payload.name, c.payload.phone)).map(c => ({k: "p", c, t: (c.payload || {}).time || ""}));
   const all = mir.concat(pn).sort((x, y) => {
     const qx = x.k === "m" && x.a.queue_order !== null, qy = y.k === "m" && y.a.queue_order !== null;
     if (qx && qy) return x.a.queue_order - y.a.queue_order;
     if (qx !== qy) return qx ? -1 : 1;
     return x.t < y.t ? -1 : x.t > y.t ? 1 : 0;
   });
-  const total = items.length + pendCmds.filter(c => !c.appt_id && (c.payload || {}).date === day).length;
+  const total = items.length + newPend.filter(c => (c.payload || {}).date === day).length;
   $("dayInfo").textContent = (day === todayStr() ? "مواعيد اليوم — " : "مواعيد يوم ") + day + ` (${total})`;
-  if (!all.length) { $("list").innerHTML = '<div class="empty">📅<br>لا توجد حجوزات في هذا اليوم</div>'; return; }
-  $("list").innerHTML = all.map(x => {
+  if (!all.length) { setList('<div class="empty">📅<br>لا توجد حجوزات في هذا اليوم</div>'); return; }
+  setList(all.map(x => {
     if (x.k === "p") {
-      const p = x.c.payload || {};
-      return `<div class="card" data-pc="${esc(x.c.id)}"><div class="row"><span class="nm">${esc(p.name)}</span><span class="sp"></span><span class="bd e">⏳ بانتظار استلام الطبيب</span></div>
+      const p = x.c.payload || {}, aid = x.c.appt_id || "";
+      // بطاقة حجز لم يستلمه الطبيب بعد: بكامل ميزات البطاقة العادية (حضور، تنظيم الدور، ملفات) عبر معرّف الحجز المحجوز مسبقًا
+      const mine = aid ? pendCmds.filter(c => c.appt_id === aid) : [];
+      const checked = mine.some(c => c.kind === "checkin" || (c.kind === "queue" && (c.payload || {}).action === "set"));
+      let h = `<div class="card" data-pc="${esc(x.c.id)}" data-aid="${esc(aid)}"><div class="row"><span class="nm">${esc(p.name)}</span><span class="sp"></span>${checked ? '<span class="bd n">✅ حضور مسجّل</span>' : ""}<span class="bd e">⏳ بانتظار استلام الطبيب</span></div>
         <div class="row mut" style="margin-top:6px;gap:14px"><span>${p.phone ? "📞 " + esc(p.phone) : "📞 —"}</span><span>🕐 ${esc(p.time)}</span>
         <span>${p.is_free ? "🆓 كشفية مجانية" : "💵 " + Number(p.fee || 0).toLocaleString("en-US") + " د.ع"}</span></div>
-        <div class="acts"><button class="btn soft" data-act="pedit">✎ تعديل</button><button class="btn bad" data-act="pcancel">🚫 إلغاء الحجز</button></div></div>`;
+        <div class="acts">`;
+      if (aid) {
+        if (checked) h += '<button class="btn soft" data-act="up">⬆ تقديم</button><button class="btn soft" data-act="down">⬇ تأخير</button><button class="btn soft" data-act="qnum">🔢 رقم الدور</button><button class="btn soft" data-act="qclear">↩ إلغاء الدور</button>';
+        else h += '<button class="btn ok" data-act="checkin">✅ تسجيل حضور</button><button class="btn soft" data-act="qnum">🔢 رقم الدور</button>';
+      }
+      h += '<button class="btn soft" data-act="pedit">✎ تعديل</button>' + (aid ? '<button class="btn soft" data-act="files">📎 الملفات</button>' : "") + '<button class="btn bad" data-act="pcancel">🚫 إلغاء الحجز</button></div></div>';
+      return h;
     }
     const a = x.a, cancelled = a.status === "ملغى", queued = a.queue_order !== null, busy = busyIds.has(a.id) || pendCmds.some(c => c.appt_id === a.id);
     let h = `<div class="card ${cancelled ? "cx" : ""}" data-id="${esc(a.id)}"><div class="row">`;
@@ -699,8 +716,11 @@ function render() {
     if (a.status === "مجدول") h += '<button class="btn bad" data-act="cancel">🚫 إلغاء الحجز</button>';
     if (cancelled) h += '<button class="btn soft" data-act="restore">↩ استرجاع الحجز</button>';
     return h + "</div></div>";
-  }).join("");
+  }).join(""));
 }
+// لا نستبدل القائمة إلا عند تغيّر محتواها فعلًا (يمنع الوميض وقفز الصفحة مع كل تحديث دوري)
+let lastListHtml = null;
+function setList(html) { if (html !== lastListHtml) { lastListHtml = html; $("list").innerHTML = html; } }
 $("q").oninput = render;
 $("day").onchange = () => { if ($("day").value) { day = $("day").value; loadDay(); } };
 $("prev").onclick = () => shift(-1); $("next").onclick = () => shift(1);
@@ -739,7 +759,16 @@ $("list").onclick = e => {
   const b = e.target.closest("[data-act]"); if (!b) return;
   const pcEl = b.closest("[data-pc]");
   if (pcEl) { const c = pendCmds.find(x => x.id === pcEl.dataset.pc); if (!c) return;
-    if (b.dataset.act === "pedit") openForm(pendAsAppt(c), c); else if (b.dataset.act === "pcancel") cancelPending(c); return; }
+    const act = b.dataset.act, aid = c.appt_id || "", nm = (c.payload || {}).name || "";
+    if (act === "pedit") openForm(pendAsAppt(c), c);
+    else if (act === "pcancel") cancelPending(c);
+    else if (!aid) return;
+    else if (act === "checkin") send("checkin", aid, {}, `تسجيل حضور ${nm}`);
+    else if (act === "up" || act === "down") send("queue", aid, {action: act}, `تغيير دور ${nm}`);
+    else if (act === "qclear") send("queue", aid, {action: "clear"}, `إلغاء دور ${nm}`);
+    else if (act === "qnum") { const n = prompt("رقم الدور الجديد لـ " + nm, ""); if (n) send("queue", aid, {action: "set", n: parseInt(n, 10)}, `رقم دور ${nm}`); }
+    else if (act === "files") openFiles(pendAsAppt(c));
+    return; }
   const card = b.closest(".card"); const a = getItem(card.dataset.id); if (!a) return;
   const act = b.dataset.act;
   if (act === "checkin") send("checkin", a.id, {}, `تسجيل حضور ${a.patient_name}`);
@@ -754,10 +783,15 @@ $("list").onclick = e => {
 
 // ---------- إلغاء حجز لم يستلمه الطبيب بعد ----------
 async function cancelPending(c) {
-  const nm = (c.payload || {}).name || "";
-  if (!confirm(`إلغاء حجز ${nm}؟ لم يستلمه الطبيب بعد فيُحذف بدون أثر.`)) return;
+  const nm = (c.payload || {}).name || "", aid = c.appt_id || "";
+  if (!confirm(`إلغاء حجز ${nm}؟ لم يستلمه الطبيب بعد فيُحذف بدون أثر${aid ? " (مع أي ملفات رفعتها له وطلبات حضور أو دور)" : ""}.`)) return;
   try {
     const r = await api("DELETE", `appt_commands?id=eq.${encodeURIComponent(c.id)}&done_at=is.null`, null, "return=representation");
+    if (r && r.length && aid) {
+      // الحجز حُذف قبل استلامه: ننظّف توابعه (حضور/دور معلّقان وملفات مرفوعة له) حتى لا يبقى منها شيء معلّقًا
+      try { await api("DELETE", `appt_commands?appt_id=eq.${encodeURIComponent(aid)}&kind=in.(checkin,queue)&done_at=is.null`, null, "return=minimal"); } catch (e) {}
+      try { for (const f of await listMine(aid)) await deleteFile(f); } catch (e) {}
+    }
     delete pending[c.id];
     $("err").innerHTML = r && r.length ? '<div class="msg s">✅ أُلغي الحجز قبل استلام الطبيب</div>' : '<div class="msg w">استلمه الطبيب قبل لحظات — ألغِه من بطاقته بعد ظهورها</div>';
     setTimeout(() => { if (!Object.keys(pending).length) $("err").innerHTML = ""; }, 5000);
@@ -799,9 +833,10 @@ function openForm(a, pc) {
       age: $("fAge").value.trim(), address: $("fAddr").value.trim(), is_free: $("fFree").checked, fee: $("fFree").checked ? 0 : Number($("fFee").value || 0)};
     if (!v.name) { $("fMsg").innerHTML = '<div class="msg e">الاسم مطلوب</div>'; return; }
     if (!v.date || !v.time) { $("fMsg").innerHTML = '<div class="msg e">التاريخ والوقت مطلوبان</div>'; return; }
-    if (pc) {   // تعديل حجز لم يستلمه الطبيب: نبدّل محتوى الطلب نفسه
+    if (pc) {   // تعديل حجز لم يستلمه الطبيب: نبدّل محتوى الطلب نفسه (مع إبقاء علامة «حجز جديد»)
       try {
-        const r = await api("PATCH", `appt_commands?id=eq.${encodeURIComponent(pc.id)}&done_at=is.null`, {payload: v}, "return=representation");
+        const body = (pc.payload || {}).new ? {...v, new: true} : v;
+        const r = await api("PATCH", `appt_commands?id=eq.${encodeURIComponent(pc.id)}&done_at=is.null`, {payload: body}, "return=representation");
         if (!r || !r.length) { $("fMsg").innerHTML = '<div class="msg w">استلمه الطبيب قبل لحظات — أغلق هذه النافذة وعدّله من بطاقته</div>'; return; }
       } catch (e) { $("fMsg").innerHTML = `<div class="msg e">${esc(e.message)}</div>`; return; }
       closeModal(); if (v.date !== day) { day = v.date; $("day").value = day; }
@@ -814,7 +849,9 @@ function openForm(a, pc) {
       if (!Object.keys(payload).length) { closeModal(); return; }
     }
     closeModal();
-    send("save", a ? a.id : null, payload, (a ? "تعديل حجز " : "حجز جديد: ") + v.name);
+    // حجز جديد: نعيّن له معرّفًا من الآن (يُنشأ به عند الطبيب) حتى تعمل بطاقته بكامل الميزات قبل الاستلام
+    if (a) send("save", a.id, payload, "تعديل حجز " + v.name);
+    else send("save", crypto.randomUUID().replaceAll("-", ""), {...v, new: true}, "حجز جديد: " + v.name);
     if (!a && v.date !== day) { day = v.date; $("day").value = day; }
   };
   // Enter يحفظ من أي حقل
