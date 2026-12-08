@@ -32,7 +32,7 @@ const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZ
 <section id="login">
   <h2>🩺 عيادة د. ناجي كاظم الدراجي</h2>
   <div style="color:var(--mut);font-size:13px">سجّل الدخول بحسابك (الصيدلية، السكرتيرة، المختبر، وظائف الرئة)</div>
-  <label>الإيميل</label><input id="em" type="email" dir="ltr" autocomplete="username">
+  <label>الإيميل</label><input id="em" type="email" dir="ltr" data-fixdir="1" autocomplete="username">
   <label>كلمة المرور</label><input id="pw" type="password" dir="ltr" autocomplete="current-password">
   <div id="loginMsg"></div>
   <button id="loginBtn">دخول</button>
@@ -234,7 +234,7 @@ label{display:block;font-size:12px;color:var(--mut);margin:9px 0 3px;font-weight
 .msg{padding:9px 12px;border-radius:10px;margin:8px 0;font-size:13px;font-weight:700}
 .msg.e{background:var(--bad-bg);color:var(--bad)}.msg.s{background:var(--ok-bg);color:var(--ok)}.msg.w{background:var(--warn-bg);color:var(--warn)}
 /* رسائل الحالة («بانتظار الطبيب» والنتائج) تطفو أسفل الشاشة بدل أن تدفع القائمة للأسفل وتُرجعها للأعلى */
-.float{position:fixed;inset-inline:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 78px);z-index:6;pointer-events:none;max-width:616px;margin:0 auto}
+.float{position:fixed;inset-inline:12px;top:calc(env(safe-area-inset-top,0px) + 58px);z-index:30;pointer-events:none;max-width:616px;margin:0 auto}
 .float .msg{box-shadow:0 4px 14px rgba(14,59,133,.22);margin:6px 0}
 .float:empty{display:none}
 .dev{white-space:nowrap}
@@ -263,7 +263,7 @@ header h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 
 
 <header>
-  <h1>🗓️ عيادة د. ناجي كاظم الدراجي</h1>
+  <h1>🗓️ عيادة د. ناجي كاظم الدراجي <small>إصدار 3</small></h1>
   <span class="dev off" id="dev"></span>
   <button class="btn soft" id="logout">خروج</button>
 </header>
@@ -281,7 +281,7 @@ header h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
       <input id="q" placeholder="🔍 بحث بالاسم أو الهاتف..." style="margin-top:8px">
       <div class="mut" id="dayInfo" style="margin-top:6px"></div>
     </div>
-    <div class="float"><div id="pend"></div><div id="err"></div></div>
+    <div class="float"><div id="err"></div></div>
     <div id="list"></div>
   </section>
 </main>
@@ -292,6 +292,16 @@ header h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const SESSION_KEY = "clinic_session";
+// اتجاه الكتابة تلقائيًا: أول حرف لاتيني → من اليسار لليمين، أول حرف عربي (أو فراغ) → من اليمين لليسار
+function fixDir(el) {
+  if (!el || !el.tagName || !/^(INPUT|TEXTAREA)$/.test(el.tagName)) return;
+  if (el.tagName === "INPUT" && !/^(text|search|email|)$/.test(el.type || "")) return;
+  if (el.dataset.fixdir) return;
+  const m = (el.value || "").match(/[A-Za-z\u0590-\u08FF]/);
+  if (m && /[A-Za-z]/.test(m[0])) { if (el.dir !== "ltr") el.dir = "ltr"; el.style.textAlign = "left"; }
+  else { if (el.hasAttribute("dir")) el.removeAttribute("dir"); el.style.textAlign = ""; }
+}
+["input", "focusin", "keyup", "change", "compositionend"].forEach(ev => document.addEventListener(ev, e => fixDir(e.composedPath()[0]), true));
 let session = null, stopView = null;
 
 // ---------- المصادقة والشبكة (مشتركة بين كل الشاشات) ----------
@@ -494,7 +504,7 @@ $("addMed").onclick = () => openMed(null);
 function openMed(m) {
   $("modalBox").innerHTML = `<h3 style="margin-top:0;color:var(--pri-d)">${m ? "تعديل دواء" : "إضافة دواء"}</h3>
     <label>اسم الدواء *</label><input id="fN" value="${esc(m?.name)}">
-    <label>الاسم العلمي (اختياري)</label><input id="fG" dir="ltr" value="${esc(m?.generic_name)}">
+    <label>الاسم العلمي (اختياري)</label><input id="fG" dir="ltr" data-fixdir="1" value="${esc(m?.generic_name)}">
     <label>الجرعة</label><input id="fD" value="${esc(m?.dose)}">
     <label>ملاحظات</label><textarea id="fT" rows="2">${esc(m?.notes)}</textarea>
     <div id="fMsg"></div>
@@ -627,9 +637,26 @@ function mountSecretary(root, me) {
   let timers = [], modalOpen = false;
 async function refreshAll() { await loadPending(); await Promise.all([loadStatus(), loadDay()]); }
 // حجوزاتي وتعديلاتي التي لم يستلمها جهاز الطبيب بعد (تظهر كبطاقات عادية، وأقدر أعدّلها أو ألغيها)
+// حجوزات قديمة معلّقة أُرسلت بلا معرّف: نعيد إنشاءها بمعرّف محجوز مسبقًا لتصير بكامل الميزات (حضور، دور، ملفات)
+let migrating = false;
+async function upgradeLegacy() {
+  migrating = true;
+  try {
+    for (const c of pendCmds.filter(x => x.kind === "save" && !x.appt_id)) {
+      const id = crypto.randomUUID().replaceAll("-", ""), aid = crypto.randomUUID().replaceAll("-", "");
+      await api("POST", "appt_commands", {id, kind: "save", appt_id: aid, payload: {...(c.payload || {}), new: true}}, "return=minimal");
+      let r = null;
+      try { r = await api("DELETE", `appt_commands?id=eq.${encodeURIComponent(c.id)}&done_at=is.null`, null, "return=representation"); } catch (e) {}
+      if (!(r && r.length)) { try { await api("DELETE", `appt_commands?id=eq.${id}&done_at=is.null`, null, "return=minimal"); } catch (e) {} }   // استلمه الطبيب أثناء الترقية: لا نكرّره
+    }
+    pendCmds = await api("GET", "appt_commands?select=id,kind,appt_id,payload,created_at&kind=in.(save,checkin,queue)&done_at=is.null&order=created_at.asc");
+    renderPend(); render();
+  } catch (e) {} finally { migrating = false; }
+}
 async function loadPending() {
   try { pendCmds = await api("GET", "appt_commands?select=id,kind,appt_id,payload,created_at&kind=in.(save,checkin,queue)&done_at=is.null&order=created_at.asc"); } catch (e) {}
   renderPend();
+  if (!migrating && pendCmds.some(c => c.kind === "save" && !c.appt_id)) await upgradeLegacy();
 }
 const OVERLAY = {name: "patient_name", date: "appt_date", time: "appt_time", phone: "phone", age: "age", address: "address", fee: "fee", is_free: "is_free", status: "status"};
 function withPending(a) {
@@ -651,8 +678,6 @@ async function loadStatus() {
     } else devOnline = false;
   } catch (e) { devOnline = false; }
   if (devHook) devHook();
-  $("dev").className = "dev " + (devOnline ? "on" : "off");
-  $("dev").textContent = devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 جهاز الطبيب غير متصل — الطلبات تنتظر";
   renderPend();
 }
 
@@ -687,7 +712,7 @@ function render() {
       const p = x.c.payload || {}, aid = x.c.appt_id || "";
       // بطاقة حجز لم يستلمه الطبيب بعد: بكامل ميزات البطاقة العادية (حضور، تنظيم الدور، ملفات) عبر معرّف الحجز المحجوز مسبقًا
       const mine = aid ? pendCmds.filter(c => c.appt_id === aid) : [];
-      const checked = mine.some(c => c.kind === "checkin" || (c.kind === "queue" && (c.payload || {}).action === "set"));
+      let checked = false; for (const c of mine) { if (c.kind === "checkin" || (c.kind === "queue" && (c.payload || {}).action === "set")) checked = true; else if (c.kind === "queue" && (c.payload || {}).action === "clear") checked = false; }
       let h = `<div class="card" data-pc="${esc(x.c.id)}" data-aid="${esc(aid)}"><div class="row"><span class="nm">${esc(p.name)}</span><span class="sp"></span>${checked ? '<span class="bd n">✅ حضور مسجّل</span>' : ""}<span class="bd e">⏳ بانتظار استلام الطبيب</span></div>
         <div class="row mut" style="margin-top:6px;gap:14px"><span>${p.phone ? "📞 " + esc(p.phone) : "📞 —"}</span><span>🕐 ${esc(p.time)}</span>
         <span>${p.is_free ? "🆓 كشفية مجانية" : "💵 " + Number(p.fee || 0).toLocaleString("en-US") + " د.ع"}</span></div>
@@ -736,8 +761,10 @@ async function send(kind, appt, payload, label) {
   } catch (e) { $("err").innerHTML = `<div class="msg e">تعذّر الإرسال: ${esc(e.message)}</div>`; }
 }
 function renderPend() {
+  // حالة جهاز الطبيب وعدد الطلبات المنتظرة في الشريط العلوي (لا شريط أصفر يغطي الأزرار)
   const n = new Set([...pendCmds.map(c => c.id), ...Object.keys(pending)]).size;
-  $("pend").innerHTML = n ? `<div class="msg w">⏳ ${n} طلب بانتظار التنفيذ على جهاز الطبيب${devOnline ? "" : " — الجهاز غير متصل حاليًا، وسيُنفَّذ أول ما يفتح"}</div>` : "";
+  $("dev").className = "dev " + (devOnline ? "on" : "off");
+  $("dev").textContent = devOnline ? "🟢 جهاز الطبيب متصل" + (n ? " — قيد التنفيذ " + n : "") : "🔴 جهاز الطبيب غير متصل — الطلبات تنتظر" + (n ? " " + n : "");
 }
 let polling = false;
 async function pollCmds() {
