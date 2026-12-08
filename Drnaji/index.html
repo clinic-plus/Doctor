@@ -263,7 +263,7 @@ header h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 
 
 <header>
-  <h1>🗓️ عيادة د. ناجي كاظم الدراجي <small>إصدار 3</small></h1>
+  <h1>🗓️ عيادة د. ناجي كاظم الدراجي <small>إصدار 4</small></h1>
   <span class="dev off" id="dev"></span>
   <button class="btn soft" id="logout">خروج</button>
 </header>
@@ -689,18 +689,36 @@ async function loadDay() {
 }
 
 // ---------- عرض ----------
+// ترتيب الدور كما سيصير بعد تنفيذ طلباتي المعلّقة (حضور/تقديم/تأخير/رقم/إلغاء دور) حتى تظهر نتيجتها فورًا قبل أن يستلمها الطبيب
+function simQueue(newIds) {
+  const known = new Set([...items.map(x => x.id), ...newIds]);
+  const q = items.filter(x => x.queue_order !== null && x.status !== "ملغى").sort((a, b) => a.queue_order - b.queue_order).map(x => x.id);
+  for (const c of pendCmds) {
+    const id = c.appt_id; if (!id || !known.has(id)) continue;
+    const i = q.indexOf(id), p = c.payload || {};
+    if (c.kind === "checkin") { if (i < 0) q.push(id); }
+    else if (c.kind === "queue") {
+      if (p.action === "clear") { if (i >= 0) q.splice(i, 1); }
+      else if (p.action === "up" || p.action === "down") { const j = i + (p.action === "up" ? -1 : 1); if (i >= 0 && j >= 0 && j < q.length) [q[i], q[j]] = [q[j], q[i]]; }
+      else if (p.action === "set") { const n = parseInt(p.n, 10); if (n >= 1) { if (i >= 0) q.splice(i, 1); q.splice(Math.min(n - 1, q.length), 0, id); } }
+    }
+  }
+  return new Map(q.map((id, k) => [id, k]));
+}
 const stCls = s => s === "مكتمل" ? "d" : s === "ملغى" ? "c" : "n";
 function render() {
   const q = $("q").value.trim().toLowerCase();
   const match = (n, ph) => !q || String(n || "").toLowerCase().includes(q) || String(ph || "").includes(q);
   const busyIds = new Set(Object.values(pending).map(p => p.appt).filter(Boolean));
-  const mir = items.map(withPending).filter(a => match(a.patient_name, a.phone)).map(a => ({k: "m", a, t: a.appt_time || ""}));
   const mirIds = new Set(items.map(x => x.id));
   const newPend = pendCmds.filter(c => isNewPend(c) && !(c.appt_id && mirIds.has(c.appt_id)));   // حجز لم يصل الطبيب بعد (ولم يظهر بالمرآة)
-  const pn = newPend.filter(c => (c.payload || {}).date === day && match(c.payload.name, c.payload.phone)).map(c => ({k: "p", c, t: (c.payload || {}).time || ""}));
+  const qsim = simQueue(newPend.filter(c => c.appt_id && (c.payload || {}).date === day).map(c => c.appt_id));
+  const mir = items.map(withPending).map(a => ({...a, queue_order: qsim.has(a.id) ? qsim.get(a.id) : null})).filter(a => match(a.patient_name, a.phone)).map(a => ({k: "m", a, t: a.appt_time || ""}));
+  const pn = newPend.filter(c => (c.payload || {}).date === day && match(c.payload.name, c.payload.phone)).map(c => ({k: "p", c, t: (c.payload || {}).time || "", qo: c.appt_id && qsim.has(c.appt_id) ? qsim.get(c.appt_id) : null}));
   const all = mir.concat(pn).sort((x, y) => {
-    const qx = x.k === "m" && x.a.queue_order !== null, qy = y.k === "m" && y.a.queue_order !== null;
-    if (qx && qy) return x.a.queue_order - y.a.queue_order;
+    const ox = x.k === "m" ? x.a.queue_order : x.qo, oy = y.k === "m" ? y.a.queue_order : y.qo;
+    const qx = ox !== null, qy = oy !== null;
+    if (qx && qy) return ox - oy;
     if (qx !== qy) return qx ? -1 : 1;
     return x.t < y.t ? -1 : x.t > y.t ? 1 : 0;
   });
@@ -711,9 +729,8 @@ function render() {
     if (x.k === "p") {
       const p = x.c.payload || {}, aid = x.c.appt_id || "";
       // بطاقة حجز لم يستلمه الطبيب بعد: بكامل ميزات البطاقة العادية (حضور، تنظيم الدور، ملفات) عبر معرّف الحجز المحجوز مسبقًا
-      const mine = aid ? pendCmds.filter(c => c.appt_id === aid) : [];
-      let checked = false; for (const c of mine) { if (c.kind === "checkin" || (c.kind === "queue" && (c.payload || {}).action === "set")) checked = true; else if (c.kind === "queue" && (c.payload || {}).action === "clear") checked = false; }
-      let h = `<div class="card" data-pc="${esc(x.c.id)}" data-aid="${esc(aid)}"><div class="row"><span class="nm">${esc(p.name)}</span><span class="sp"></span>${checked ? '<span class="bd n">✅ حضور مسجّل</span>' : ""}<span class="bd e">⏳ بانتظار استلام الطبيب</span></div>
+      const checked = x.qo !== null && x.qo !== undefined;
+      let h = `<div class="card" data-pc="${esc(x.c.id)}" data-aid="${esc(aid)}"><div class="row">${checked ? `<button class="qn" data-act="qnum">${x.qo + 1}</button>` : ""}<span class="nm">${esc(p.name)}</span><span class="sp"></span>${checked ? '<span class="bd n">✅ حضور مسجّل</span>' : ""}<span class="bd e">⏳ بانتظار استلام الطبيب</span></div>
         <div class="row mut" style="margin-top:6px;gap:14px"><span>${p.phone ? "📞 " + esc(p.phone) : "📞 —"}</span><span>🕐 ${esc(p.time)}</span>
         <span>${p.is_free ? "🆓 كشفية مجانية" : "💵 " + Number(p.fee || 0).toLocaleString("en-US") + " د.ع"}</span></div>
         <div class="acts">`;
@@ -758,6 +775,7 @@ async function send(kind, appt, payload, label) {
   try {
     await api("POST", "appt_commands", {id, kind, appt_id: appt || null, payload: payload || {}}, "return=minimal");
     pending[id] = {label, appt}; await loadPending(); render(); setTimeout(pollCmds, 600);
+    if (!devOnline) { $("err").innerHTML = `<div class="msg w">📨 أُرسل: ${esc(label)} — يظهر أثره الآن وسيُثبَّت عند اتصال جهاز الطبيب</div>`; setTimeout(() => { if (!Object.keys(pending).length) $("err").innerHTML = ""; }, 4000); }
   } catch (e) { $("err").innerHTML = `<div class="msg e">تعذّر الإرسال: ${esc(e.message)}</div>`; }
 }
 function renderPend() {
