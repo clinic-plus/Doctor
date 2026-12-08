@@ -263,7 +263,7 @@ header h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 
 
 <header>
-  <h1>🗓️ عيادة د. ناجي كاظم الدراجي <small>إصدار 4</small></h1>
+  <h1>🗓️ عيادة د. ناجي كاظم الدراجي <small>إصدار 6</small></h1>
   <span class="dev off" id="dev"></span>
   <button class="btn soft" id="logout">خروج</button>
 </header>
@@ -274,7 +274,7 @@ header h1{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
     <div class="card">
       <div class="row">
         <button class="btn soft" id="prev">‹</button>
-        <input id="day" type="date" style="flex:1;min-width:0">
+        <input id="day" type="date" lang="en-GB" style="flex:1;min-width:0">
         <button class="btn soft" id="next">›</button>
         <button class="btn" id="today">اليوم</button>
       </div>
@@ -674,7 +674,7 @@ async function loadStatus() {
     if (s.length) {
       defaultFee = s[0].default_fee || defaultFee;
       const age = (Date.now() - new Date(s[0].last_seen).getTime()) / 1000;
-      devOnline = age < 60;
+      devOnline = age < 15;
     } else devOnline = false;
   } catch (e) { devOnline = false; }
   if (devHook) devHook();
@@ -775,7 +775,6 @@ async function send(kind, appt, payload, label) {
   try {
     await api("POST", "appt_commands", {id, kind, appt_id: appt || null, payload: payload || {}}, "return=minimal");
     pending[id] = {label, appt}; await loadPending(); render(); setTimeout(pollCmds, 600);
-    if (!devOnline) { $("err").innerHTML = `<div class="msg w">📨 أُرسل: ${esc(label)} — يظهر أثره الآن وسيُثبَّت عند اتصال جهاز الطبيب</div>`; setTimeout(() => { if (!Object.keys(pending).length) $("err").innerHTML = ""; }, 4000); }
   } catch (e) { $("err").innerHTML = `<div class="msg e">تعذّر الإرسال: ${esc(e.message)}</div>`; }
 }
 function renderPend() {
@@ -854,7 +853,7 @@ function openForm(a, pc) {
     <label>الاسم *</label>
     <input id="fName" value="${esc(a?.patient_name)}" autocomplete="off">
     <div id="devWarn" class="warnline"></div>
-    <div class="g2"><div><label>التاريخ *</label><input id="fDate" type="date" value="${esc(a?.appt_date || day)}"></div>
+    <div class="g2"><div><label>التاريخ *</label><input id="fDate" type="date" lang="en-GB" value="${esc(a?.appt_date || day)}"></div>
       <div><label>الوقت *</label><input id="fTime" type="time" value="${esc(a?.appt_time || nowHM())}"></div></div>
     <div class="g2"><div><label>رقم الهاتف</label><input id="fPhone" type="tel" value="${esc(a?.phone)}"></div>
       <div><label>العمر</label><input id="fAge" inputmode="numeric" value="${esc(a?.age)}"></div></div>
@@ -971,7 +970,7 @@ async function shrink(f) {
   $("logout").onclick = logout;
   $("day").value = day;
   refreshAll();
-  timers = [setInterval(() => { if (!modalOpen) refreshAll(); else loadStatus(); }, 4000), setInterval(pollCmds, 1000)];
+  timers = [setInterval(() => { if (!modalOpen) refreshAll(); else loadStatus(); }, 2000), setInterval(pollCmds, 1000)];
   return () => timers.forEach(clearInterval);
 }
 
