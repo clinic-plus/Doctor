@@ -1388,7 +1388,7 @@ function apptSearchSource(ctx, q, rerender){
   if(clean.length < 2){ c.q = ''; c.rows = []; c.gen = -1; return appointments; }
   const isNewQuery = c.q !== clean;
   if(isNewQuery || c.gen !== dataGen){
-    if(isNewQuery) c.rows = [];   // نص جديد: نفرّغ. نفس النص بعد تحديث: نُبقي النتائج حتى تصل الجديدة
+    if(isNewQuery){ c.rows = []; c.status = 'loading'; }   // نص جديد: نفرّغ. نفس النص بعد تحديث: نُبقي النتائج حتى تصل الجديدة
     c.q = clean; c.gen = dataGen;
     clearTimeout(c.timer);
     c.timer = setTimeout(async ()=>{
@@ -1399,9 +1399,12 @@ function apptSearchSource(ctx, q, rerender){
           .order('appt_date',{ascending:false}).order('id'), 500);
         if(c.q !== clean) return;
         c.rows = rows.map(apptFromRow);
+        c.status = 'done'; c.err = '';
         rerender();
       }catch(e){
         console.error('appt search', e);
+        c.status = 'error'; c.err = (e && (e.message || e.code)) ? String(e.message || e.code) : 'خطأ غير معروف';
+        rerender();
         if(!isNetworkError(e)) showToast('تعذر البحث في الحجوزات القديمة');
       }
     }, 350);
@@ -1478,8 +1481,22 @@ async function showOlderAppointments(){
   renderSecAppointments(); renderTodayAppointments();
   showToast('تم تحميل الحجوزات منذ ' + apptWindowStart);
 }
-function olderApptsFooterHtml(searching){
-  if(searching) return `<div class="hint" style="text-align:center;margin-top:14px;">🔎 نتائج البحث تشمل كل التواريخ.</div>`;
+function apptSearchStatusHtml(ctx){
+  const c = apptSearchCache[ctx];
+  let msg;
+  if(c.status === 'loading') msg = '⏳ جارِ البحث في كل التواريخ...';
+  else if(c.status === 'error') msg = '⚠️ تعذر البحث في القاعدة: ' + escapeHtml(c.err);
+  else{
+    const n = c.rows.length;
+    const oldest = n ? c.rows.reduce((m,a)=> (a.date && a.date < m) ? a.date : m, c.rows[0].date || '') : '';
+    msg = n ? `🔎 البحث في كل التواريخ: وُجد ${n} حجزًا، أقدمها بتاريخ ${oldest}` : '🔎 البحث في كل التواريخ: لم يُعثر على حجوزات بهذا الاسم أو الرقم';
+  }
+  // رقم الإصدار يظهر هنا للتأكد أن الجهاز يعمل بآخر ملف مرفوع
+  return `<div class="hint" style="text-align:center;margin-top:14px;">${msg}<br><small style="opacity:.6;">إصدار البحث: ${APP_BUILD}</small></div>`;
+}
+const APP_BUILD = '2026-12-17';
+function olderApptsFooterHtml(searching, ctx){
+  if(searching) return apptSearchStatusHtml(ctx);
   return `<div style="text-align:center;margin-top:14px;">
     <div class="hint" style="margin-bottom:8px;">القائمة تعرض الحجوزات منذ ${apptWindowStart}. للوصول إلى مريض أقدم اكتب اسمه أو رقمه في خانة البحث أعلاه، فالبحث يشمل كل التواريخ.</div>
     <button class="btn btn-outline btn-sm" onclick="showOlderAppointments()">⬇️ عرض حجوزات أقدم (${APPT_WINDOW_DAYS} يومًا إضافية)</button>
@@ -3155,7 +3172,7 @@ async function cancelAppointmentByStaff(id){
   }
 }
 function renderSecAppointments(){
-  const q = (document.getElementById('secApptSearch').value||'').toLowerCase();
+  const q = (document.getElementById('secApptSearch').value||'').trim().toLowerCase();
   const filter = document.getElementById('secApptFilter').value;
   const today = todayStr();
   const dateInput = document.getElementById('secApptDate');
@@ -3189,7 +3206,7 @@ function renderSecAppointments(){
   list.sort((a,b)=> (a.date+(a.time||'')) < (b.date+(b.time||'')) ? -1 : 1);
 
   const wrap = document.getElementById('secApptTableWrap');
-  const secFooter = filter==='all' ? olderApptsFooterHtml(cleanSearchText(q).length>=2)
+  const secFooter = filter==='all' ? olderApptsFooterHtml(cleanSearchText(q).length>=2, 'sec')
     : otherDatesHintHtml('sec', q, list, 'secApptFilter', 'all', renderSecAppointments);
   if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة') + secFooter; return; }
   wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'sec')).join('')}</div>` + secFooter;
@@ -3588,7 +3605,7 @@ async function renderDoctorDash(){
   }
 }
 function renderTodayAppointments(){
-  const q = (document.getElementById('docApptSearch').value||'').toLowerCase();
+  const q = (document.getElementById('docApptSearch').value||'').trim().toLowerCase();
   const filter = document.getElementById('docApptFilter').value;
   const today = todayStr();
   const dateInput = document.getElementById('docApptDate');
@@ -3614,7 +3631,7 @@ function renderTodayAppointments(){
   statsEl.innerHTML = statCard('إجمالي', total) + statCard('مكتمل', done, true) + statCard('بالانتظار', waiting) + statCard('ملغى', list.filter(a=>a.status==='ملغى').length);
 
   const wrap = document.getElementById('todayApptWrap');
-  const olderFooter = (filter==='past' || filter==='all') ? olderApptsFooterHtml(cleanSearchText(q).length>=2)
+  const olderFooter = (filter==='past' || filter==='all') ? olderApptsFooterHtml(cleanSearchText(q).length>=2, 'doc')
     : otherDatesHintHtml('doc', q, list, 'docApptFilter', 'all', renderTodayAppointments);
   if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة') + olderFooter; return; }
   wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'doc')).join('')}</div>` + olderFooter;

@@ -12,7 +12,7 @@
    السجل الجديد يظهر بالواجهة فقط بعد اكتمال المزامنة وإعادة التحميل.
    ===================================================================== */
 
-const SW_VERSION   = 'clinic-v3';
+const SW_VERSION   = 'clinic-v4';
 const SHELL_CACHE   = SW_VERSION + '-shell';
 const RUNTIME_CACHE  = SW_VERSION + '-runtime';
 const DB_NAME     = 'clinic-offline-queue';
