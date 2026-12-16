@@ -12,11 +12,14 @@
    السجل الجديد يظهر بالواجهة فقط بعد اكتمال المزامنة وإعادة التحميل.
    ===================================================================== */
 
-const SW_VERSION   = 'clinic-v2';
+const SW_VERSION   = 'clinic-v3';
 const SHELL_CACHE   = SW_VERSION + '-shell';
 const RUNTIME_CACHE  = SW_VERSION + '-runtime';
 const DB_NAME     = 'clinic-offline-queue';
 const STORE_NAME   = 'pending-requests';
+/* أقصى عدد لنتائج القراءة المحفوظة بالكاش: الاستعلامات الجديدة (السجل الطبي، الدخل حسب الفترة...)
+   لكل منها رابط مختلف، فبدون حد يكبر الكاش دون توقف. الأقدم يُحذف أولًا. */
+const MAX_RUNTIME_ENTRIES = 80;
 
 /* الملفات الأساسية لتشغيل الواجهة دون إنترنت.
    نضيف صفحة التطبيق نفسها ومكتبات الـCDN التي يعتمد عليها. */
@@ -83,6 +86,13 @@ async function queueCount(){
 function isSupabaseUrl(url){
   try{ return new URL(url).hostname.endsWith('.supabase.co'); }catch(e){ return false; }
 }
+async function trimCache(cache){
+  try{
+    const keys = await cache.keys();
+    const extra = keys.length - MAX_RUNTIME_ENTRIES;
+    for(let i=0; i<extra; i++) await cache.delete(keys[i]);
+  }catch(e){}
+}
 function isMutating(method){
   return ['POST','PATCH','PUT','DELETE'].includes(method.toUpperCase());
 }
@@ -135,7 +145,7 @@ async function handleReadRequest(req){
   const cache = await caches.open(RUNTIME_CACHE);
   try{
     const res = await fetch(req.clone());
-    if(res && res.ok) cache.put(req, res.clone());
+    if(res && res.ok) cache.put(req, res.clone()).then(()=>trimCache(cache)).catch(()=>{});
     return res;
   }catch(err){
     const cached = await cache.match(req);

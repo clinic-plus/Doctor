@@ -1328,28 +1328,119 @@ if('serviceWorker' in navigator){
 }
 
 /* ===================== تحميل البيانات ===================== */
+/* ---- جلب كل الصفوف على دفعات ----
+   قاعدة البيانات تقطع أي طلب عند 1000 صف (حد سوباييس الافتراضي) دون أي رسالة خطأ،
+   لذلك لا نعتمد على طلب واحد أبدًا: نطلب صفحات متتالية حتى تنتهي الصفوف.
+   makeQuery: دالة تُرجع استعلامًا جديدًا في كل مرة (ويجب أن يحتوي ترتيبًا ثابتًا ينتهي بـ id). */
+const FETCH_PAGE = 1000;
+async function fetchAllRows(makeQuery, maxRows){
+  const all = [];
+  let from = 0;
+  const cap = maxRows || 500000;
+  while(all.length < cap){
+    const to = from + Math.min(FETCH_PAGE, cap - all.length) - 1;
+    const {data, error} = await makeQuery().range(from, to);
+    if(error) throw error;
+    const rows = data || [];
+    if(rows.length === 0) break;
+    all.push(...rows);
+    from += rows.length; // نتقدّم بعدد ما وصل فعلًا، حتى لو كان حد الخادم أصغر من المطلوب
+  }
+  return all;
+}
+
+/* ---- نافذة الحجوزات المحمّلة محليًا ----
+   القائمة العامة تعرض الحجوزات منذ تاريخ البداية وما بعده (كل المستقبل)، وتُجلب كاملة دون قطع.
+   الأقدم يُجلب عند الطلب: السجل الطبي، الديون، الدخل، عدد الزيارات. */
+const APPT_WINDOW_DAYS = 60;
+function dateMinusDays(days){
+  // نُرجع أول يوم من الشهر لا اليوم نفسه، كي لا يتغيّر رابط الاستعلام كل يوم:
+  // الكاش (sw.js) يعتمد على ثبات الرابط ليعرض البيانات عند انقطاع الإنترنت
+  const d = new Date(); d.setDate(d.getDate() - days);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-01';
+}
+let apptWindowDays = APPT_WINDOW_DAYS;
+let apptWindowStart = dateMinusDays(APPT_WINDOW_DAYS);
+let debtAppointments = []; // الزيارات المكتملة التي عليها دين (تُجلب من القاعدة مباشرة، بغض النظر عن قِدمها)
+function findAppt(id){
+  return appointments.find(x=>x.id===id) || debtAppointments.find(x=>x.id===id);
+}
+
 async function loadData(){
   try{
     const currentLimit = Math.max(10, patientsOffset || 10);
-    const [pRes, aRes] = await Promise.all([
-      sb.from('patients').select('*').order('created_at',{ascending:false}).limit(currentLimit),
-      sb.from(apptTable()).select('*').order('appt_date',{ascending:false}).order('appt_time',{ascending:false})
+    apptWindowStart = dateMinusDays(apptWindowDays);
+    const table = apptTable();
+    const [pRows, aRows] = await Promise.all([
+      fetchAllRows(()=> sb.from('patients').select('*').order('created_at',{ascending:false}).order('id'), currentLimit),
+      fetchAllRows(()=> sb.from(table).select('*').gte('appt_date', apptWindowStart)
+        .order('appt_date',{ascending:false}).order('appt_time',{ascending:false}).order('id'))
     ]);
-    if(pRes.error) throw pRes.error;
-    if(aRes.error) throw aRes.error;
-    patients = (pRes.data||[]).map(patientFromRow);
-    appointments = (aRes.data||[]).map(apptFromRow);
-    patientsOffset = currentLimit; patientsHasMore = (pRes.data||[]).length === currentLimit;
+    patients = pRows.map(patientFromRow);
+    appointments = aRows.map(apptFromRow);
+    patientsOffset = currentLimit; patientsHasMore = pRows.length === currentLimit;
   }catch(e){
     console.error(e);
     if(!isNetworkError(e)) showToast('تعذر تحميل البيانات');
   }
+  if(currentRole === 'doctor') await loadDebtAppointments();
+}
+// الديون: المكتملة التي لها مبلغ مدفوع محدد (paid ليس فارغًا). الفارغ يعني مدفوع بالكامل فلا دين فيه.
+async function loadDebtAppointments(){
+  try{
+    const rows = await fetchAllRows(()=> sb.from('appointments').select('*')
+      .eq('status','مكتمل').not('paid','is',null).order('appt_date',{ascending:true}).order('id'));
+    debtAppointments = rows.map(apptFromRow).filter(a=> apptRemaining(a) > 0);
+  }catch(e){
+    console.error('loadDebtAppointments', e);
+    if(!isNetworkError(e)) showToast('تعذر تحميل الديون');
+  }
+}
+
+/* ---- عدد الزيارات الأقدم من نافذة الحجوزات (لحساب "الزيارة رقم n" بدقة) ---- */
+let olderVisitCache = {};   // مفتاحه: الهاتف|الطبيب  → عدد الزيارات قبل apptWindowStart
+let olderVisitCacheStart = '';
+function olderKey(phone, doctorId){ return (phone||'')+'|'+(doctorId||''); }
+async function ensureOlderVisitCounts(phones){
+  if(olderVisitCacheStart !== apptWindowStart){ olderVisitCache = {}; olderVisitCacheStart = apptWindowStart; }
+  const need = [...new Set((phones||[]).filter(Boolean))].filter(p=> !Object.keys(olderVisitCache).some(k=>k.startsWith(p+'|')));
+  if(!need.length) return false;
+  const table = apptTable();
+  for(let i=0;i<need.length;i+=100){
+    const chunk = need.slice(i,i+100);
+    const rows = await fetchAllRows(()=> sb.from(table).select('id,phone,doctor_id')
+      .in('phone', chunk).lt('appt_date', apptWindowStart).order('id'));
+    chunk.forEach(p=>{ olderVisitCache[olderKey(p,'')] = 0; });
+    rows.forEach(r=>{ const k = olderKey(r.phone, r.doctor_id); olderVisitCache[k] = (olderVisitCache[k]||0) + 1; });
+  }
+  return true;
+}
+function olderVisitsFor(phone, doctorId){ return olderVisitCache[olderKey(phone, doctorId)] || 0; }
+// بعد تحميل الأعداد نعيد رسم القائمة المعروضة مرة واحدة فقط
+let _olderRerenderPending = false;
+function loadOlderCountsThenRerender(phones, rerender){
+  if(_olderRerenderPending) return;
+  _olderRerenderPending = true;
+  ensureOlderVisitCounts(phones).then(changed=>{ if(changed) rerender(); })
+    .catch(e=>console.error('older visit counts', e))
+    .finally(()=>{ _olderRerenderPending = false; });
+}
+async function showOlderAppointments(){
+  apptWindowDays += APPT_WINDOW_DAYS;
+  showToast('⏳ جارِ تحميل حجوزات أقدم...');
+  await loadData();
+  renderSecAppointments(); renderTodayAppointments();
+  showToast('تم تحميل الحجوزات منذ ' + apptWindowStart);
+}
+function olderApptsFooterHtml(){
+  return `<div style="text-align:center;margin-top:14px;">
+    <div class="hint" style="margin-bottom:8px;">تُعرض الحجوزات منذ ${apptWindowStart} فقط. السجل الطبي والديون والدخل تشمل كل التواريخ.</div>
+    <button class="btn btn-outline btn-sm" onclick="showOlderAppointments()">⬇️ عرض حجوزات أقدم (${APPT_WINDOW_DAYS} يومًا إضافية)</button>
+  </div>`;
 }
 async function loadMedications(){
   try{
-    const {data, error} = await sb.from('medications').select('*').order('name');
-    if(error) throw error;
-    medications = data||[];
+    medications = await fetchAllRows(()=> sb.from('medications').select('*').order('name').order('id'));
   }catch(e){ console.error(e); }
 }
 const patientSuggestSearchDebounced_helper = null; // placeholder (defined later with debounce util)
@@ -1359,7 +1450,7 @@ async function searchPatientsDb(query){
     const q = query.trim();
     if(!q) return [];
     const {data, error} = await sb.from('patients').select('*')
-      .or(`name.ilike.%${q}%,phone.ilike.%${q}%`).limit(20);
+      .or(`name.ilike.%${q}%,phone.ilike.%${q}%`).order('created_at',{ascending:false}).limit(100);
     if(error) throw error;
     const results = (data||[]).map(patientFromRow);
     results.forEach(p=>{ if(!patients.find(x=>x.id===p.id)) patients.push(p); });
@@ -1607,21 +1698,19 @@ function downloadBlob(filename, blob){
 async function downloadFullBackup(){
   try{
     showToast('⏳ جارِ تجهيز النسخة الاحتياطية...');
-    const [pRes, aRes, mRes] = await Promise.all([
-      sb.from('patients').select('*'),
-      sb.from('appointments').select('*'),
-      sb.from('medications').select('*')
+    // نجلب كل صفوف كل جدول على دفعات، فلا تُقطع النسخة عند 1000 صف
+    const [pRows, aRows, mRows] = await Promise.all([
+      fetchAllRows(()=> sb.from('patients').select('*').order('id')),
+      fetchAllRows(()=> sb.from('appointments').select('*').order('id')),
+      fetchAllRows(()=> sb.from('medications').select('*').order('id'))
     ]);
-    if(pRes.error) throw pRes.error;
-    if(aRes.error) throw aRes.error;
-    if(mRes.error) throw mRes.error;
     const backup = {
       backup_source: 'clinic-system-mustafawathiq',
       exported_at: new Date().toISOString(),
       clinic: CLINIC_NAME,
-      patients: pRes.data||[],
-      appointments: aRes.data||[],
-      medications: mRes.data||[]
+      patients: pRows,
+      appointments: aRows,
+      medications: mRows
     };
     downloadBlob(`نسخة-احتياطية-${todayStr()}.json`, new Blob([JSON.stringify(backup, null, 2)], {type:'application/json'}));
     showToast('✅ تم تحميل النسخة الاحتياطية');
@@ -1631,18 +1720,16 @@ async function exportExcel(){
   try{
     if(typeof XLSX === 'undefined'){ showToast('تعذر تحميل أداة تصدير Excel — تحقق من اتصال الإنترنت'); return; }
     showToast('⏳ جارِ تجهيز ملف Excel...');
-    const [pRes, aRes] = await Promise.all([
-      sb.from('patients').select('*'),
-      sb.from('appointments').select('*')
+    const [pRows, aRows] = await Promise.all([
+      fetchAllRows(()=> sb.from('patients').select('*').order('id')),
+      fetchAllRows(()=> sb.from('appointments').select('*').order('id'))
     ]);
-    if(pRes.error) throw pRes.error;
-    if(aRes.error) throw aRes.error;
-    const patientsSheet = (pRes.data||[]).map(p=>({
+    const patientsSheet = pRows.map(p=>({
       'الاسم': p.name, 'الهاتف': p.phone, 'أرقام بديلة': (p.alt_phones||[]).join(' / '),
       'العمر': p.age, 'الطبيب': doctorLabel(p.doctor_id), 'الجلسة المفعّلة': p.enabled_session,
       'التاريخ المرضي': p.pmh, 'تاريخ التسجيل': p.created_at
     }));
-    const apptsSheet = (aRes.data||[]).map(a=>({
+    const apptsSheet = aRows.map(a=>({
       'المريض': a.patient_name, 'الهاتف': a.phone, 'الطبيب': doctorLabel(a.doctor_id),
       'التاريخ': a.appt_date, 'الوقت': (a.appt_time||'').slice(0,5), 'نوع الزيارة': a.visit_type,
       'الجلسة': a.session_number, 'الحالة': a.status, 'الكشفية': a.fee, 'المدفوع': a.is_free ? 0 : (a.paid ?? a.fee), 'المتبقي': a.is_free ? 0 : Math.max(0,(Number(a.fee)||0) - Number(a.paid ?? a.fee)), 'مجاني': a.is_free ? 'نعم' : 'لا',
@@ -1654,6 +1741,13 @@ async function exportExcel(){
     XLSX.writeFile(wb, `بيانات-العيادة-${todayStr()}.xlsx`);
     showToast('✅ تم تصدير ملف Excel');
   }catch(err){ console.error(err); showToast('تعذر تصدير Excel'); }
+}
+// رفع الصفوف على دفعات صغيرة كي لا يتجاوز الطلب الواحد الحد المسموح عند النسخ الكبيرة
+async function upsertInChunks(table, rows){
+  for(let i=0;i<rows.length;i+=500){
+    const {error} = await sb.from(table).upsert(rows.slice(i,i+500), {onConflict:'id'});
+    if(error) throw error;
+  }
 }
 async function restoreFromBackup(){
   const fileInput = document.getElementById('restoreFileInput');
@@ -1667,18 +1761,15 @@ async function restoreFromBackup(){
     const backup = JSON.parse(text);
     const counts = {patients:0, appointments:0, medications:0};
     if(Array.isArray(backup.patients) && backup.patients.length){
-      const {error} = await sb.from('patients').upsert(backup.patients, {onConflict:'id'});
-      if(error) throw error;
+      await upsertInChunks('patients', backup.patients);
       counts.patients = backup.patients.length;
     }
     if(Array.isArray(backup.appointments) && backup.appointments.length){
-      const {error} = await sb.from('appointments').upsert(backup.appointments, {onConflict:'id'});
-      if(error) throw error;
+      await upsertInChunks('appointments', backup.appointments);
       counts.appointments = backup.appointments.length;
     }
     if(Array.isArray(backup.medications) && backup.medications.length){
-      const {error} = await sb.from('medications').upsert(backup.medications, {onConflict:'id'});
-      if(error) throw error;
+      await upsertInChunks('medications', backup.medications);
       counts.medications = backup.medications.length;
     }
     await loadData(); await loadMedications();
@@ -1745,6 +1836,7 @@ async function logout(){
   isAdmin = false;
   canDelete = true;
   myDoctorId = null;
+  apptWindowDays = APPT_WINDOW_DAYS; debtAppointments = []; olderVisitCache = {};
   updateBackupTabVisibility();
   document.getElementById('loginNavBtn').textContent = 'دخول الطاقم الطبي';
   document.getElementById('loginNavBtn').onclick = ()=>showView('login');
@@ -2938,7 +3030,8 @@ function computeSeqNumber(a){
 }
 function apptRowHtml(a, context){
   const aKey = apptOrderKey(a);
-  const visitCount = appointments.filter(x=> x.phone && x.phone===a.phone && x.doctorId===a.doctorId && apptOrderKey(x) <= aKey).length;
+  // الزيارات الأقدم من النافذة المحمّلة تُضاف من العدّاد المجلوب من القاعدة، فلا يظهر مريض قديم كأنه جديد
+  const visitCount = olderVisitsFor(a.phone, a.doctorId) + appointments.filter(x=> x.phone && x.phone===a.phone && x.doctorId===a.doctorId && apptOrderKey(x) <= aKey).length;
   const visitBadge = visitCount<=1
     ? '<span class="badge examtype">🆕 مريض جديد</span>'
     : `<span class="badge reviewtype">📖 الزيارة رقم ${visitCount}</span>`;
@@ -3035,14 +3128,15 @@ function renderSecAppointments(){
   list.sort((a,b)=> (a.date+(a.time||'')) < (b.date+(b.time||'')) ? -1 : 1);
 
   const wrap = document.getElementById('secApptTableWrap');
-  if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة'); return; }
-  wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'sec')).join('')}</div>`;
+  if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة') + (filter==='all' ? olderApptsFooterHtml() : ''); return; }
+  wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'sec')).join('')}</div>` + (filter==='all' ? olderApptsFooterHtml() : '');
+  loadOlderCountsThenRerender(list.map(a=>a.phone), renderSecAppointments);
 }
 /* ===================== قاعدة بيانات المرضى (خاصة بالطبيب فقط — لا وصول للسكرتير) ===================== */
 function renderPatientsTable(wrap, list, context){
   if(!list || list.length===0){ wrap.innerHTML = emptyState('📭','لا يوجد مرضى مطابقون'); return; }
   wrap.innerHTML = `<div class="card-list">${list.map(p=>{
-    const visits = appointments.filter(a=>a.phone && a.phone===p.phone && a.doctorId===p.doctorId).length;
+    const visits = olderVisitsFor(p.phone, p.doctorId) + appointments.filter(a=>a.phone && a.phone===p.phone && a.doctorId===p.doctorId).length;
     return `<div class="item-card">
       <div class="ic-top">
         <div class="ic-name">${escapeHtml(p.name)}</div>
@@ -3062,6 +3156,11 @@ function renderPatientsTable(wrap, list, context){
       </div>
     </div>`;
   }).join('')}</div>`;
+  loadOlderCountsThenRerender(list.map(p=>p.phone), ()=>{
+    renderPatientsTable(wrap, list, context);
+    // إعادة الرسم تمسح زر "عرض المزيد"، فنعيده إن لم يكن هناك بحث
+    if(context==='doc' && !(document.getElementById('docPatientSearch').value||'').trim()) appendLoadMorePatientsBtn(wrap);
+  });
 }
 /* ---- دمج مع سجل مريض سابق — أصبحت داخل نافذة "تعديل بيانات مريض" بدلًا من زر منفصل ---- */
 async function mergePatientFromModal(){
@@ -3164,12 +3263,38 @@ async function savePatientForm(e){
 }
 
 /* ---- السجل الطبي لمريض (بحسب رقم الهاتف، لعدم وجود ربط مباشر بمعرّف المريض بجدول المواعيد) ---- */
-function openHistoryByPhone(phone, doctorId){
-  const p = doctorId ? patients.find(x=>x.phone===phone && x.doctorId===doctorId) : patients.find(x=>x.phone===phone);
-  const effectiveDoctorId = doctorId || (p ? p.doctorId : null);
-  const visits = appointments.filter(a=>a.phone===phone && (!effectiveDoctorId || a.doctorId===effectiveDoctorId)).sort((a,b)=> apptOrderKey(a) < apptOrderKey(b) ? 1 : -1);
-  document.getElementById('historyModalTitle').textContent = 'السجل الطبي — ' + (p ? p.name : (visits[0]?visits[0].patientName:'—'));
+async function openHistoryByPhone(phone, doctorId){
+  // الزيارات تُجلب مباشرة من القاعدة (كل التواريخ) لا من القائمة المحلية المحدودة بنافذة الحجوزات
   const body = document.getElementById('historyModalBody');
+  document.getElementById('historyModalTitle').textContent = 'السجل الطبي';
+  body.innerHTML = '<div class="hint">⏳ جارِ تحميل السجل الطبي...</div>';
+  openModal('historyModal');
+  let p = doctorId ? patients.find(x=>x.phone===phone && x.doctorId===doctorId) : patients.find(x=>x.phone===phone);
+  const effectiveDoctorId = doctorId || (p ? p.doctorId : null);
+  let visits;
+  try{
+    const table = apptTable();
+    const rows = await fetchAllRows(()=>{
+      let q = sb.from(table).select('*').eq('phone', phone);
+      if(effectiveDoctorId) q = q.eq('doctor_id', effectiveDoctorId);
+      return q.order('appt_date',{ascending:false}).order('appt_time',{ascending:false}).order('id');
+    });
+    visits = rows.map(apptFromRow);
+    if(!p){
+      let pq = sb.from('patients').select('*').eq('phone', phone);
+      if(effectiveDoctorId) pq = pq.eq('doctor_id', effectiveDoctorId);
+      const {data:pRow} = await pq.limit(1).maybeSingle();
+      if(pRow){ p = patientFromRow(pRow); if(!patients.find(x=>x.id===p.id)) patients.push(p); }
+    }
+  }catch(err){
+    console.error('openHistoryByPhone', err);
+    body.innerHTML = '<div class="hint">' + (isNetworkError(err) ? 'تعذر الاتصال — تحقق من الإنترنت' : 'تعذر تحميل السجل الطبي، حاول مجددًا') + '</div>';
+    return;
+  }
+  visits.sort((a,b)=> apptOrderKey(a) < apptOrderKey(b) ? 1 : -1);
+  // نُبقي هذه الزيارات في القائمة المحلية كي تعمل أزرار التعديل والطباعة للزيارات القديمة
+  visits.forEach(v=>{ if(!appointments.find(x=>x.id===v.id)) appointments.push(v); });
+  document.getElementById('historyModalTitle').textContent = 'السجل الطبي — ' + (p ? p.name : (visits[0]?visits[0].patientName:'—'));
 
   const patientCard = p ? `<div class="item-card" style="margin-bottom:14px;background:var(--surface-2);">
       <div class="ic-top">
@@ -3219,8 +3344,9 @@ async function deleteVisitFromHistory(id, phone, doctorId){
     const {data:delRows, error} = await sb.from(apptTable()).delete().eq('id', id).select('id');
     if(error) throw error;
     if(!delRows || !delRows.length){ showToast('🚫 لا يمكنك حذف بيانات طبيب آخر'); return; }
+    olderVisitCache = {};
     await loadData();
-    renderTodayAppointments(); renderSecAppointments(); refreshSecHoursIfActive();
+    renderTodayAppointments(); renderSecAppointments(); refreshSecHoursIfActive(); renderDebts('doc');
     showToast('تم حذف الزيارة');
     openHistoryByPhone(phone, doctorId);
   }catch(err){ console.error(err); showToast('تعذر الحذف'); }
@@ -3376,7 +3502,8 @@ async function deleteVisit(id){
     const {data:delRows, error} = await sb.from(apptTable()).delete().eq('id', id).select('id');
     if(error) throw error;
     if(!delRows || !delRows.length){ showToast('🚫 لا يمكنك حذف بيانات طبيب آخر'); return; }
-    await loadData(); renderSecAppointments(); renderTodayAppointments(); refreshSecHoursIfActive();
+    olderVisitCache = {};
+    await loadData(); renderSecAppointments(); renderTodayAppointments(); refreshSecHoursIfActive(); renderDebts('doc');
     showToast('تم حذف الحجز');
   }catch(err){ console.error(err); showToast('تعذر الحذف'); }
 }
@@ -3424,8 +3551,10 @@ function renderTodayAppointments(){
   statsEl.innerHTML = statCard('إجمالي', total) + statCard('مكتمل', done, true) + statCard('بالانتظار', waiting) + statCard('ملغى', list.filter(a=>a.status==='ملغى').length);
 
   const wrap = document.getElementById('todayApptWrap');
-  if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة'); return; }
-  wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'doc')).join('')}</div>`;
+  const olderFooter = (filter==='past' || filter==='all') ? olderApptsFooterHtml() : '';
+  if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة') + olderFooter; return; }
+  wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'doc')).join('')}</div>` + olderFooter;
+  loadOlderCountsThenRerender(list.map(a=>a.phone), renderTodayAppointments);
 }
 function renderDocPatients(){
   const wrap = document.getElementById('docPatientsTableWrap');
@@ -3468,7 +3597,16 @@ async function loadMorePatients(){
 
 /* ---- الكشف ---- */
 async function openExam(apptId){
-  const a = appointments.find(x=>x.id===apptId); if(!a) return;
+  let a = findAppt(apptId);
+  if(!a){
+    // زيارة أقدم من نافذة الحجوزات المحمّلة: نجلبها من القاعدة مباشرة
+    try{
+      const {data:row, error:aErr} = await sb.from('appointments').select('*').eq('id', apptId).maybeSingle();
+      if(aErr) throw aErr;
+      if(row){ a = apptFromRow(row); appointments.push(a); }
+    }catch(e){ console.error('openExam fetch', e); }
+  }
+  if(!a){ showToast('تعذر العثور على الزيارة'); return; }
   document.getElementById('ex_apptId').value = a.id;
   document.getElementById('ex_prevDebtBox').innerHTML = debtAlertHtml(previousDebtFor(a.phone, a.id), false, true);
   document.getElementById('ex_patientId').value = '';
@@ -3586,7 +3724,11 @@ function populateIncomeScope(){
   }
   sel.style.display = 'inline-block';
 }
-function renderIncome(){
+let incomeReqId = 0;
+async function renderIncome(){
+  // لا نجلب شيئًا ما دام تبويب الدخل غير مفتوح (يُستدعى عند فتحه من switchDashTab)
+  const tab = document.getElementById('doc-income');
+  if(!tab || !tab.classList.contains('active')) return;
   populateIncomeScope();
   const scopeEl = document.getElementById('incomeScope');
   const scope = (scopeEl && scopeEl.style.display!=='none' && scopeEl.value) ? scopeEl.value : 'all';
@@ -3594,13 +3736,29 @@ function renderIncome(){
   const dateInput = document.getElementById('incomeDate');
   if(!dateInput.value) dateInput.value = todayStr();
   const d = dateInput.value;
-  const [y,m,day] = d.split('-');
-  const scopedAppts = scope==='all' ? appointments : appointments.filter(a=>a.doctorId===scope);
-  const completed = scopedAppts.filter(a=>a.status==='مكتمل' && !a.isFree);
+  const [y,m] = d.split('-');
+  // الفترة المطلوبة تُجلب من القاعدة مباشرة (كل الزيارات المكتملة فيها) وليس من القائمة المحلية المحدودة
+  let from, to;
+  if(mode==='daily'){ from = d; to = d; }
+  else if(mode==='monthly'){ from = y+'-'+m+'-01'; to = y+'-'+m+'-'+String(new Date(Number(y), Number(m), 0).getDate()).padStart(2,'0'); }
+  else{ from = y+'-01-01'; to = y+'-12-31'; }
+  const reqId = ++incomeReqId;
+  document.getElementById('incomeBars').innerHTML = '<div class="hint">⏳ جارِ تحميل الدخل...</div>';
   let filtered;
-  if(mode==='daily') filtered = completed.filter(a=>a.date===d);
-  else if(mode==='monthly') filtered = completed.filter(a=> a.date && a.date.startsWith(y+'-'+m));
-  else filtered = completed.filter(a=> a.date && a.date.startsWith(y));
+  try{
+    const rows = await fetchAllRows(()=>{
+      let q = sb.from('appointments').select('id,doctor_id,appt_date,status,fee,paid,is_free')
+        .eq('status','مكتمل').gte('appt_date', from).lte('appt_date', to);
+      if(scope!=='all') q = q.eq('doctor_id', scope);
+      return q.order('appt_date').order('id');
+    });
+    if(reqId !== incomeReqId) return; // وصل طلب أحدث، نتجاهل هذه النتيجة القديمة
+    filtered = rows.map(apptFromRow).filter(a=> !a.isFree);
+  }catch(e){
+    console.error('renderIncome', e);
+    if(reqId === incomeReqId) document.getElementById('incomeBars').innerHTML = '<div class="hint">' + (isNetworkError(e) ? 'تعذر الاتصال — تحقق من الإنترنت' : 'تعذر تحميل الدخل') + '</div>';
+    return;
+  }
   const total = filtered.reduce((s,a)=> s+apptPaidAmount(a), 0);
   document.getElementById('incomeStats').innerHTML =
     statCard('عدد الزيارات المدفوعة', filtered.length) +
@@ -3619,7 +3777,8 @@ function renderIncome(){
 /* ===================== قائمة الديون ===================== */
 function getDebtAppointments(){
   // د. مصطفى (صلاحية كاملة) يرى كل الديون، أما د. مقداد فيرى ديون مرضاه فقط
-  return appointments.filter(a=> a.status==='مكتمل' && apptRemaining(a)>0
+  // المصدر: debtAppointments المجلوبة مباشرة من القاعدة (كل التواريخ) وليس قائمة الحجوزات المحدودة بنافذة زمنية
+  return debtAppointments.filter(a=> a.status==='مكتمل' && apptRemaining(a)>0
     && (isFullAccess || a.doctorId===myDoctorId));
 }
 // الديون السابقة لمريض (حسب رقم هاتفه وأرقامه البديلة) — للطبيب فقط، ولا تشمل الزيارة المستثناة
@@ -3702,7 +3861,7 @@ function renderDebts(pfx){
     </div>`).join('');
 }
 function openDebtPayment(apptId){
-  const a = appointments.find(x=>x.id===apptId); if(!a) return;
+  const a = findAppt(apptId); if(!a) return;
   const rem = apptRemaining(a);
   document.getElementById('dp_apptId').value = a.id;
   document.getElementById('dp_info').textContent = (a.patientName||'—') + ' — المتبقي';
@@ -3716,7 +3875,7 @@ async function submitDebtPayment(e){
   const restore = setFormSaving(e.target, '⏳ جارِ الحفظ...');
   try{
     const id = document.getElementById('dp_apptId').value;
-    const a = appointments.find(x=>x.id===id);
+    const a = findAppt(id);
     if(!a){ showToast('تعذر إيجاد الزيارة'); return; }
     const rem = apptRemaining(a);
     const amount = Math.min(Math.max(0, Number(document.getElementById('dp_amount').value)||0), rem);
@@ -3942,7 +4101,7 @@ async function checkDrugInteractions(prefix){
 
 /* ===================== طباعة الوصفة الطبية ===================== */
 function printPrescription(apptId){
-  const v = appointments.find(a=>a.id===apptId);
+  const v = findAppt(apptId);
   if(!v){ showToast('تعذر العثور على الزيارة'); return; }
   const p = patients.find(x=>x.phone===v.phone);
 
