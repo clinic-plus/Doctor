@@ -1373,10 +1373,46 @@ let apptWindowDays = APPT_WINDOW_DAYS;
 let apptWindowStart = dateMinusDays(APPT_WINDOW_DAYS);
 let debtAppointments = []; // الزيارات المكتملة التي عليها دين (تُجلب من القاعدة مباشرة، بغض النظر عن قِدمها)
 function findAppt(id){
-  return appointments.find(x=>x.id===id) || debtAppointments.find(x=>x.id===id);
+  return appointments.find(x=>x.id===id) || debtAppointments.find(x=>x.id===id)
+    || apptSearchCache.sec.rows.find(x=>x.id===id) || apptSearchCache.doc.rows.find(x=>x.id===id);
 }
 
+/* ---- البحث في الحجوزات يشمل كل التواريخ ----
+   القائمة المحلية تحمل الحجوزات منذ بداية النافذة فقط، فالبحث بالاسم أو الهاتف يُرسل للقاعدة مباشرة
+   وتُضاف نتائجه للقائمة المعروضة. النتائج تُحفظ ما دام نص البحث نفسه، فلا يمسحها التحديث التلقائي. */
+const apptSearchCache = {sec:{q:'',rows:[],timer:null,gen:-1}, doc:{q:'',rows:[],timer:null,gen:-1}};
+function cleanSearchText(q){ return (q||'').replace(/[,()%*\\]/g,' ').trim(); }
+function apptSearchSource(ctx, q, rerender){
+  const c = apptSearchCache[ctx];
+  const clean = cleanSearchText(q);
+  if(clean.length < 2){ c.q = ''; c.rows = []; c.gen = -1; return appointments; }
+  const isNewQuery = c.q !== clean;
+  if(isNewQuery || c.gen !== dataGen){
+    if(isNewQuery) c.rows = [];   // نص جديد: نفرّغ. نفس النص بعد تحديث: نُبقي النتائج حتى تصل الجديدة
+    c.q = clean; c.gen = dataGen;
+    clearTimeout(c.timer);
+    c.timer = setTimeout(async ()=>{
+      try{
+        const table = apptTable();
+        const rows = await fetchAllRows(()=> sb.from(table).select('*')
+          .or(`patient_name.ilike.%${clean}%,phone.ilike.%${clean}%`)
+          .order('appt_date',{ascending:false}).order('id'), 500);
+        if(c.q !== clean) return;
+        c.rows = rows.map(apptFromRow);
+        rerender();
+      }catch(e){
+        console.error('appt search', e);
+        if(!isNetworkError(e)) showToast('تعذر البحث في الحجوزات القديمة');
+      }
+    }, 350);
+  }
+  const ids = new Set(appointments.map(a=>a.id));
+  return appointments.concat(c.rows.filter(a=>!ids.has(a.id)));
+}
+
+let dataGen = 0;
 async function loadData(){
+  dataGen++;
   try{
     const currentLimit = Math.max(10, patientsOffset || 10);
     apptWindowStart = dateMinusDays(apptWindowDays);
@@ -1442,10 +1478,25 @@ async function showOlderAppointments(){
   renderSecAppointments(); renderTodayAppointments();
   showToast('تم تحميل الحجوزات منذ ' + apptWindowStart);
 }
-function olderApptsFooterHtml(){
+function olderApptsFooterHtml(searching){
+  if(searching) return `<div class="hint" style="text-align:center;margin-top:14px;">🔎 نتائج البحث تشمل كل التواريخ.</div>`;
   return `<div style="text-align:center;margin-top:14px;">
-    <div class="hint" style="margin-bottom:8px;">تُعرض الحجوزات منذ ${apptWindowStart} فقط. السجل الطبي والديون والدخل تشمل كل التواريخ.</div>
+    <div class="hint" style="margin-bottom:8px;">القائمة تعرض الحجوزات منذ ${apptWindowStart}. للوصول إلى مريض أقدم اكتب اسمه أو رقمه في خانة البحث أعلاه، فالبحث يشمل كل التواريخ.</div>
     <button class="btn btn-outline btn-sm" onclick="showOlderAppointments()">⬇️ عرض حجوزات أقدم (${APPT_WINDOW_DAYS} يومًا إضافية)</button>
+  </div>`;
+}
+// عند البحث بفلتر محدد (اليوم/القادمة...) وظهور زيارات للمريض بتواريخ أخرى: زر يحوّل الفلتر إلى كل التواريخ
+function otherDatesHintHtml(ctx, q, shownList, selectId, allValue, rerenderName){
+  if(cleanSearchText(q).length < 2) return '';
+  const shown = new Set(shownList.map(a=>a.id));
+  const c = apptSearchCache[ctx];
+  const extra = apptSearchSource(ctx, q, ()=>{}).filter(a=>{
+    const ql = q.toLowerCase();
+    return !shown.has(a.id) && ((a.patientName||'').toLowerCase().includes(ql) || (a.phone||'').includes(ql));
+  }).length;
+  if(!extra) return '';
+  return `<div style="text-align:center;margin-top:14px;">
+    <button class="btn btn-outline btn-sm" onclick="document.getElementById('${selectId}').value='${allValue}';${rerenderName.name}()">🔎 وُجدت ${extra} زيارة بتواريخ أخرى — عرضها</button>
   </div>`;
 }
 async function loadMedications(){
@@ -3089,7 +3140,7 @@ function apptRowHtml(a, context){
   </div>`;
 }
 async function cancelAppointmentByStaff(id){
-  const a = appointments.find(x=>x.id===id); if(!a) return;
+  const a = findAppt(id); if(!a) return;
   if(!(await customConfirm(`إلغاء حجز "${a.patientName}" بتاريخ ${a.date}${a.time?(' الساعة '+fmtSlot12(a.time)):''}؟ سيتحول إلى ملغى ويصبح وقته متاحًا لمريض آخر.`, 'إلغاء الحجز'))) return;
   try{
     const {data, error} = await sb.from(apptTable()).update({status:'ملغى'}).eq('id', id).select('id');
@@ -3123,7 +3174,7 @@ function renderSecAppointments(){
     }
   }
 
-  let list = [...appointments];
+  let list = [...apptSearchSource('sec', q, renderSecAppointments)];
   if(docFilterValue) list = list.filter(a=>a.doctorId===docFilterValue);
   if(filter==='today') list = list.filter(a=>a.date===today);
   else if(filter==='day'){
@@ -3138,8 +3189,10 @@ function renderSecAppointments(){
   list.sort((a,b)=> (a.date+(a.time||'')) < (b.date+(b.time||'')) ? -1 : 1);
 
   const wrap = document.getElementById('secApptTableWrap');
-  if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة') + (filter==='all' ? olderApptsFooterHtml() : ''); return; }
-  wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'sec')).join('')}</div>` + (filter==='all' ? olderApptsFooterHtml() : '');
+  const secFooter = filter==='all' ? olderApptsFooterHtml(cleanSearchText(q).length>=2)
+    : otherDatesHintHtml('sec', q, list, 'secApptFilter', 'all', renderSecAppointments);
+  if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة') + secFooter; return; }
+  wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'sec')).join('')}</div>` + secFooter;
   loadOlderCountsThenRerender(list.map(a=>a.phone), renderSecAppointments);
 }
 /* ===================== قاعدة بيانات المرضى (خاصة بالطبيب فقط — لا وصول للسكرتير) ===================== */
@@ -3426,7 +3479,7 @@ async function linkVisitToPreviousPatient(targetPatientId, prefix){
 
 /* ---- تعديل/حذف حجز (يشترك به السكرتير والطبيب) ---- */
 function openEditVisit(id){
-  const a = appointments.find(x=>x.id===id); if(!a) return;
+  const a = findAppt(id); if(!a) return;
   document.getElementById('vm_apptId').value = a.id;
   const doctorWrap = document.getElementById('vm_doctorWrap');
   if(isFullAccess){
@@ -3541,7 +3594,7 @@ function renderTodayAppointments(){
   const dateInput = document.getElementById('docApptDate');
   if(dateInput) dateInput.style.display = (filter==='day') ? 'inline-block' : 'none';
 
-  let list = [...appointments];
+  let list = [...apptSearchSource('doc', q, renderTodayAppointments)];
   if(filter==='today') list = list.filter(a=>a.date===today);
   else if(filter==='day'){
     if(dateInput && !dateInput.value) dateInput.value = today;
@@ -3561,22 +3614,43 @@ function renderTodayAppointments(){
   statsEl.innerHTML = statCard('إجمالي', total) + statCard('مكتمل', done, true) + statCard('بالانتظار', waiting) + statCard('ملغى', list.filter(a=>a.status==='ملغى').length);
 
   const wrap = document.getElementById('todayApptWrap');
-  const olderFooter = (filter==='past' || filter==='all') ? olderApptsFooterHtml() : '';
+  const olderFooter = (filter==='past' || filter==='all') ? olderApptsFooterHtml(cleanSearchText(q).length>=2)
+    : otherDatesHintHtml('doc', q, list, 'docApptFilter', 'all', renderTodayAppointments);
   if(list.length===0){ wrap.innerHTML = emptyState('📭','لا توجد حجوزات مطابقة') + olderFooter; return; }
   wrap.innerHTML = `<div class="card-list">${list.map(a=>apptRowHtml(a,'doc')).join('')}</div>` + olderFooter;
   loadOlderCountsThenRerender(list.map(a=>a.phone), renderTodayAppointments);
 }
+// نتيجة آخر بحث في سجل المرضى تُحفظ، كي لا يمسحها التحديث التلقائي (كل 25 ثانية) فيختفي المريض القديم
+let docPatientSearchCache = {q:'', list:[]};
 function renderDocPatients(){
   const wrap = document.getElementById('docPatientsTableWrap');
   const q = (document.getElementById('docPatientSearch').value||'').trim();
-  renderPatientsTable(wrap, q ? patients.filter(p=>(p.name||'').includes(q)||(p.phone||'').includes(q)) : patients, 'doc');
-  if(!q) appendLoadMorePatientsBtn(wrap);
+  if(q){
+    if(docPatientSearchCache.q === q){
+      docPatientSearchCache.list.forEach(p=>{ if(!patients.find(x=>x.id===p.id)) patients.push(p); });
+      renderPatientsTable(wrap, docPatientSearchCache.list, 'doc');
+      // نحدّث النتيجة بصمت (قد يكون المريض عُدّل أو حُذف)، دون رسالة "جارِ البحث"
+      searchPatientsDb(q).then(list=>{
+        if((document.getElementById('docPatientSearch').value||'').trim() !== q) return;
+        docPatientSearchCache = {q, list};
+        renderPatientsTable(wrap, list, 'doc');
+      });
+    }else renderDocPatientsDebounced();
+    return;
+  }
+  renderPatientsTable(wrap, patients, 'doc');
+  appendLoadMorePatientsBtn(wrap);
 }
 const renderDocPatientsDebounced = debounce(async function(){
   const q = (document.getElementById('docPatientSearch').value||'').trim();
   const wrap = document.getElementById('docPatientsTableWrap');
   let list = patients;
-  if(q){ wrap.innerHTML = emptyState('🔎','جارِ البحث...'); list = await searchPatientsDb(q); }
+  if(q){
+    wrap.innerHTML = emptyState('🔎','جارِ البحث...');
+    list = await searchPatientsDb(q);
+    if((document.getElementById('docPatientSearch').value||'').trim() !== q) return; // تغيّر نص البحث أثناء الانتظار
+    docPatientSearchCache = {q, list};
+  }
   renderPatientsTable(wrap, list, 'doc');
   if(!q) appendLoadMorePatientsBtn(wrap);
 }, 300);
