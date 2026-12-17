@@ -177,6 +177,9 @@
   .dose-warning{background:var(--danger-bg);color:var(--danger);padding:10px 14px;border-radius:10px;font-size:13.5px;font-weight:700;margin-bottom:8px;}
   .dose-hint{background:var(--surface);border:1px dashed var(--line);color:var(--text-muted);padding:8px 12px;border-radius:10px;font-size:12.5px;margin-top:8px;}
   .hint{font-size:12.5px;color:var(--text-muted);}
+  .data-table th,.data-table td{padding:8px 10px;border-bottom:1px solid var(--border,#e5e7eb);text-align:right;white-space:nowrap;}
+  .data-table th{background:var(--surface-2);font-weight:700;}
+  .empty{padding:18px;text-align:center;color:var(--text-muted);}
   .friday-box{margin:0 0 14px;}
   .friday-box .switch-row{justify-content:space-between;}
   .friday-box .field{margin-top:14px;margin-bottom:0;}
@@ -752,6 +755,7 @@
       <button class="side-btn active" data-tab="sec-appointments" onclick="switchDashTab(this,'sec')">📅 الحجوزات</button>
       <button class="side-btn" data-tab="sec-hours" onclick="switchDashTab(this,'sec')">🕒 أوقات اليوم</button>
       <button class="side-btn" data-tab="sec-new" onclick="switchDashTab(this,'sec')">➕ حجز جديد</button>
+      <button class="side-btn" data-tab="sec-deletions" onclick="switchDashTab(this,'sec')">🗑️ سجل المحذوفات</button>
     </aside>
     <main class="dash-main">
       <div class="dash-header"><h2 id="secGreeting">مرحبًا بك</h2><button class="btn btn-outline btn-sm" onclick="logout()">تسجيل الخروج ⏏</button></div>
@@ -770,6 +774,17 @@
             <select id="secApptDoctorFilter" class="doctor-filter-select" onchange="renderSecAppointments()" style="display:none;"><option value="">كل الأطباء</option></select>
           </div>
           <div id="secApptTableWrap"></div>
+        </div>
+      </div>
+
+      <div class="dash-tab" id="sec-deletions">
+        <div class="panel">
+          <div class="toolbar">
+            <input class="search-input" placeholder="ابحث بالاسم أو رقم الهاتف..." id="secDelSearch" oninput="renderDeletionLog('sec')">
+            <button class="btn btn-outline btn-sm" onclick="loadDeletionLog('sec',true)">🔄 تحديث</button>
+          </div>
+          <p class="hint" style="margin:0 0 12px;">كل حجز أو مريض يُحذف يُسجَّل هنا مع وقت الحذف ومن قام به. يعمل السجل منذ 17-12-2026، ولا يُظهر ما حُذف قبل ذلك.</p>
+          <div id="secDelWrap"></div>
         </div>
       </div>
 
@@ -853,6 +868,7 @@
       <button class="side-btn" data-tab="doc-income" onclick="switchDashTab(this,'doc')">💰 الدخل</button>
       <button class="side-btn" data-tab="doc-medications" onclick="switchDashTab(this,'doc')">💊 قائمة الأدوية</button>
       <button class="side-btn" data-tab="doc-debts" onclick="switchDashTab(this,'doc')">💳 قائمة الديون</button>
+      <button class="side-btn" data-tab="doc-deletions" onclick="switchDashTab(this,'doc')">🗑️ سجل المحذوفات</button>
       <button class="side-btn" data-tab="doc-appearance" id="doc-appearance-btn" style="display:none;" onclick="switchDashTab(this,'doc')">🎨 مظهر الموقع</button>
       <button class="side-btn" data-tab="doc-accounts" id="doc-accounts-btn" style="display:none;" onclick="switchDashTab(this,'doc')">👥 إدارة الحسابات</button>
       <button class="side-btn" data-tab="doc-backup" id="doc-backup-btn" style="display:none;" onclick="switchDashTab(this,'doc')">💾 نسخ احتياطي</button>
@@ -944,6 +960,17 @@
           </div>
           <p class="hint" style="margin:0 0 12px;">تُضاف الزيارة المكتملة إلى هنا تلقائيًا عندما يكون المدفوع أقل من الكشفية، وتُحذف تلقائيًا عند تسديد كامل المتبقي.</p>
           <div id="docDebtWrap"></div>
+        </div>
+      </div>
+
+      <div class="dash-tab" id="doc-deletions">
+        <div class="panel">
+          <div class="toolbar">
+            <input class="search-input" placeholder="ابحث بالاسم أو رقم الهاتف..." id="docDelSearch" oninput="renderDeletionLog('doc')">
+            <button class="btn btn-outline btn-sm" onclick="loadDeletionLog('doc',true)">🔄 تحديث</button>
+          </div>
+          <p class="hint" style="margin:0 0 12px;">كل حجز أو مريض يُحذف يُسجَّل هنا مع وقت الحذف ومن قام به. يعمل السجل منذ 17-12-2026، ولا يُظهر ما حُذف قبل ذلك.</p>
+          <div id="docDelWrap"></div>
         </div>
       </div>
 
@@ -1769,6 +1796,50 @@ function switchDashTab(btn, prefix){
   if(btn.dataset.tab==='doc-appearance'){ renderAppearanceTab(); }
   if(btn.dataset.tab==='doc-medications') renderMedications();
   if(btn.dataset.tab==='doc-debts') renderDebts('doc');
+  if(btn.dataset.tab==='sec-deletions') loadDeletionLog('sec');
+  if(btn.dataset.tab==='doc-deletions') loadDeletionLog('doc');
+}
+
+
+/* ===================== سجل المحذوفات ===================== */
+let deletionLogRows = null;
+let deletionLogError = '';
+async function loadDeletionLog(prefix, force){
+  const wrap = document.getElementById(prefix+'DelWrap');
+  if(!wrap) return;
+  if(deletionLogRows && !force){ renderDeletionLog(prefix); return; }
+  wrap.innerHTML = '<div class="empty">⏳ جارِ التحميل...</div>';
+  try{
+    const data = await fetchAllRows(()=> sb.from('deletion_log')
+      .select('id,deleted_at,table_name,patient_name,phone,appt_date,deleted_by_name,deleted_by_role')
+      .order('deleted_at',{ascending:false}).order('id',{ascending:false}));
+    deletionLogRows = data || [];
+    deletionLogError = '';
+  }catch(e){
+    deletionLogRows = null;
+    deletionLogError = 'تعذّر تحميل السجل: ' + ((e && e.message) || 'خطأ غير معروف');
+  }
+  renderDeletionLog(prefix);
+}
+function renderDeletionLog(prefix){
+  const wrap = document.getElementById(prefix+'DelWrap');
+  if(!wrap) return;
+  if(deletionLogError){ wrap.innerHTML = '<div class="empty" style="color:var(--danger);">'+escapeHtml(deletionLogError)+'</div>'; return; }
+  if(!deletionLogRows){ return; }
+  const q = (document.getElementById(prefix+'DelSearch')||{}).value || '';
+  const qq = q.trim().toLowerCase();
+  const rows = qq ? deletionLogRows.filter(r=> ((r.patient_name||'')+' '+(r.phone||'')).toLowerCase().includes(qq)) : deletionLogRows;
+  if(!rows.length){
+    wrap.innerHTML = '<div class="empty">'+(qq ? 'لا نتائج مطابقة.' : 'لا توجد عمليات حذف مسجّلة حتى الآن.')+'</div>';
+    return;
+  }
+  const fmt = iso => { try{ return new Date(iso).toLocaleString('en-GB',{timeZone:'Asia/Baghdad',hour12:true,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}); }catch(e){ return iso||''; } };
+  const body = rows.map(r=>{
+    const kind = r.table_name==='appointments' ? 'حجز' : 'سجل مريض';
+    const who = (r.deleted_by_name || 'غير معروف') + (r.deleted_by_role ? ' ('+(r.deleted_by_role==='doctor'?'طبيب':r.deleted_by_role==='secretary'?'سكرتير':r.deleted_by_role)+')' : '');
+    return '<tr><td>'+escapeHtml(fmt(r.deleted_at))+'</td><td>'+kind+'</td><td>'+escapeHtml(r.patient_name||'—')+'</td><td dir="ltr" style="text-align:right;">'+escapeHtml(r.phone||'—')+'</td><td>'+escapeHtml(r.appt_date||'—')+'</td><td>'+escapeHtml(who)+'</td></tr>';
+  }).join('');
+  wrap.innerHTML = '<div style="overflow-x:auto;"><table class="data-table" style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr><th>وقت الحذف</th><th>النوع</th><th>الاسم</th><th>الهاتف</th><th>تاريخ الموعد</th><th>حُذف بواسطة</th></tr></thead><tbody>'+body+'</tbody></table></div>';
 }
 
 /* ===================== النسخ الاحتياطي والاستعادة (متاح فقط لصاحب الصلاحية الكاملة) ===================== */
@@ -1928,7 +1999,7 @@ async function logout(){
   isAdmin = false;
   canDelete = true;
   myDoctorId = null;
-  apptWindowDays = APPT_WINDOW_DAYS; debtAppointments = []; olderVisitCache = {};
+  apptWindowDays = APPT_WINDOW_DAYS; debtAppointments = []; olderVisitCache = {}; deletionLogRows = null; deletionLogError = '';
   updateBackupTabVisibility();
   document.getElementById('loginNavBtn').textContent = 'دخول الطاقم الطبي';
   document.getElementById('loginNavBtn').onclick = ()=>showView('login');
@@ -2153,6 +2224,11 @@ async function loadTimeSlots(prefix){
 function selectTimeSlot(prefix, hhmm){
   const st = bookingCalState[prefix];
   // السكرتير يمكنها اختيار وقت محجوز ظاهريًا عند الحاجة (حجز استثنائي)، أما المريض العام فمقيّد بالأوقات المتاحة فقط
+  if(st.slots[hhmm] === false){
+    // الوقت المحجوز يُرفض دائمًا من القاعدة (فهرس منع التكرار)، فلا نتركه يُختار أصلًا
+    showToast('⛔ هذا الوقت محجوز لمريض آخر، اختر وقتًا أخضر');
+    return;
+  }
   if(prefix!=='s' && st.slots[hhmm] !== true) return;
   st.selectedTime = hhmm;
   document.getElementById(prefix+'_time').value = hhmm;
@@ -3024,6 +3100,26 @@ function toggleNewPatientFields(){
   }
 }
 
+
+async function finalBookingPrecheck(doctorId, date, time){
+  try{
+    const [slotsRes, offRanges] = await Promise.all([
+      sb.rpc('public_get_time_slots', {p_doctor_id: doctorId, p_appt_date: date}),
+      fetchTimeOffRanges(doctorId, date, date)
+    ]);
+    if(isDateInRanges(date, offRanges||[])){
+      return {title:'الطبيب في إجازة بهذا التاريخ', detail:'اختر يومًا آخر ثم اضغط «تأكيد الحجز».', refreshSlots:false};
+    }
+    if(slotsRes && !slotsRes.error && Array.isArray(slotsRes.data)){
+      const hit = slotsRes.data.find(r=> String(r.slot_time).slice(0,5) === String(time).slice(0,5));
+      if(hit && hit.is_available === false){
+        return {title:'هذا الوقت صار محجوزًا لمريض آخر', detail:'حُدّثت قائمة الأوقات. اختر وقتًا أخضر ثم اضغط «تأكيد الحجز».', refreshSlots:true};
+      }
+    }
+  }catch(e){ console.warn('finalBookingPrecheck skipped', e); }
+  return null;
+}
+
 async function submitSecretaryBooking(e){
   e.preventDefault();
   const restore = setFormSaving(e.target, '⏳ جارِ حفظ الحجز...');
@@ -3058,6 +3154,19 @@ async function submitSecretaryBooking(e){
     }
 
     hideBookingFailure();
+    // فحص أخير بأحدث بيانات قبل الإرسال: قد يكون موظف آخر حجز هذا الوقت، أو أُضيفت إجازة بعد فتح النموذج.
+    // إن لم يتوفر اتصال نتخطى الفحص ويتولى الإرسال والحفظ المؤجل الباقي.
+    const stale = await finalBookingPrecheck(doctorId, date, time);
+    if(stale){
+      showBookingFailure(stale.title, stale.detail);
+      if(stale.refreshSlots){
+        const stS = bookingCalState.s;
+        stS.selectedTime = null; stS.manualTime = null;
+        document.getElementById('s_time').value = '';
+        try{ await loadTimeSlots('s'); }catch(e){}
+      }
+      restore(); return;
+    }
     // سجل المريض الجديد والحجز يُنشآن معًا في عملية واحدة داخل القاعدة:
     // إذا فشل الحجز لأي سبب لا يبقى سجل مريض بلا حجز
     const {data: bookRes, error} = await sb.rpc('staff_book_appointment', {
@@ -3105,6 +3214,7 @@ async function submitSecretaryBooking(e){
       try{ await loadTimeSlots('s'); }catch(e){}
     }else{
       // رسائل القاعدة عربية وواضحة (إجازة الطبيب، يوم الجمعة...)، فنعرضها كما هي
+      if(raw.includes('إجازة')){ try{ await loadAvailabilityWindow('s'); renderBookingCalendar('s'); }catch(e){} }
       showBookingFailure(/[\u0600-\u06FF]/.test(raw) ? raw : 'تعذر حفظ الحجز', /[\u0600-\u06FF]/.test(raw) ? 'عدّل البيانات ثم أعد المحاولة.' : ('تفاصيل الخطأ: ' + (raw || 'غير معروف')));
     }
   }
