@@ -1308,27 +1308,41 @@ function renderSyncBanner(){
 }
 window.addEventListener('online', () => {
   renderSyncBanner();
-  if(navigator.serviceWorker && navigator.serviceWorker.controller){
-    navigator.serviceWorker.controller.postMessage({type:'sw-try-sync'});
-  }
+  requestSwSync();
 });
 window.addEventListener('offline', renderSyncBanner);
 
 if('serviceWorker' in navigator){
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').catch(err => console.error('SW register failed', err));
+    // عند فتح الموقع: اعرض أي حجوزات رُفضت أثناء إغلاقه، وأرسل ما بقي محفوظًا
+    navigator.serviceWorker.ready.then(reg=>{
+      if(reg.active) reg.active.postMessage({type:'sw-get-failed'});
+      setTimeout(requestSwSync, 1500);
+    });
   });
   navigator.serviceWorker.addEventListener('message', event => {
     const msg = event.data || {};
     if(msg.type === 'sw-queued'){
       pendingSyncCount = msg.count || 0;
       renderSyncBanner();
+    }else if(msg.type === 'sw-sync-failed'){
+      if(navigator.vibrate) navigator.vibrate([200,100,200]);
+      alert('❌ ' + (msg.isBooking ? 'لم يتم الحجز' : 'لم يُحفظ التعديل') + ' بعد عودة الإنترنت\n\n' + (msg.label||'') + '\nالسبب: ' + (msg.reason||'') + '\n\nيرجى إعادة إدخاله.');
+      if(navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage({type:'sw-get-failed'});
+    }else if(msg.type === 'sw-failed-list'){
+      renderFailedSyncList(msg.list || []);
+    }else if(msg.type === 'sw-need-token'){
+      setTimeout(()=>requestSwSync(true), 1000);
+    }else if(msg.type === 'sw-sync-booked'){
+      showToast('✅ أُرسل الحجز المحفوظ وتم بنجاح: ' + (msg.label||''));
+      const box = document.getElementById('bookingFailBox'); if(box) box.style.display = 'none';
     }else if(msg.type === 'sw-sync-progress'){
       showToast('تمت مزامنة ' + msg.synced + ' تعديل محفوظ محليًا');
     }else if(msg.type === 'sw-sync-complete'){
       pendingSyncCount = 0;
       renderSyncBanner();
-      showToast('✅ تمت مزامنة جميع التعديلات مع الخادم');
+      showToast(msg.rejected ? ('⚠️ انتهى الإرسال، لكن ' + msg.rejected + ' لم يُحفظ — راجع القائمة الحمراء') : '✅ تمت مزامنة جميع التعديلات مع الخادم');
       loadData().then(()=>{
         if(currentRole === 'secretary'){ renderSecretaryDash(); refreshSecretaryDash(); }
         else if(currentRole === 'doctor'){ renderDoctorDash(); refreshDoctorDash(); }
@@ -3043,22 +3057,25 @@ async function submitSecretaryBooking(e){
       if(!name){ showToast('يرجى إدخال اسم المريض'); restore(); return; }
     }
 
-    if(patientId){
-      if(pmh){
-        const {error: pErr} = await sb.from('patients').update({pmh}).eq('id', patientId);
-        if(pErr) console.error(pErr);
-      }
-    }else{
-      const {error: newPErr} = await sb.from('patients').insert({doctor_id: doctorId, name, phone, age, pmh: pmh||null});
-      if(newPErr){ console.error(newPErr); showToast('تعذر إنشاء سجل المريض، لم يتم الحجز'); restore(); return; }
-    }
-
-    const {error} = await sb.from(apptTable()).insert({
-      doctor_id: doctorId, patient_name:name, phone, age, visit_type:visitType||null,
-      appt_date:date, appt_time:time, notes: notes||null, session_number: sessionNumber,
-      status:'مجدول'
+    hideBookingFailure();
+    // سجل المريض الجديد والحجز يُنشآن معًا في عملية واحدة داخل القاعدة:
+    // إذا فشل الحجز لأي سبب لا يبقى سجل مريض بلا حجز
+    const {data: bookRes, error} = await sb.rpc('staff_book_appointment', {
+      p_doctor_id: doctorId, p_patient_id: patientId || null, p_name: name, p_phone: phone, p_age: age || null,
+      p_pmh: pmh || null, p_appt_date: date, p_appt_time: time, p_visit_type: visitType || null,
+      p_notes: notes || null, p_session_number: sessionNumber
     });
     if(error) throw error;
+    const queuedOffline = !!(bookRes && bookRes[0] && bookRes[0].queued);
+    if(!queuedOffline && (!bookRes || !bookRes.length || !bookRes[0].appt_id)) throw new Error('لم يتأكد الخادم من حفظ الحجز');
+    if(queuedOffline){
+      // لا إنترنت: الحجز محفوظ على هذا الجهاز وسيُرسل تلقائيًا عند عودة الاتصال
+      document.getElementById('secBookingForm').reset();
+      document.getElementById('s_patientSearchInput').value = '';
+      document.getElementById('s_patientSelect').value = '';
+      showBookingPending(name, date, time);
+      restore(); return;
+    }
 
     document.getElementById('secBookingForm').reset();
     document.getElementById('s_patientSearchInput').value = '';
@@ -3080,15 +3097,135 @@ async function submitSecretaryBooking(e){
     if(listTabBtn) switchDashTab(listTabBtn, 'sec');
   }catch(err){
     console.error(err);
-    if(err && (err.code==='23505' || (err.message||'').toLowerCase().includes('duplicate'))){
-      showToast('هذا الوقت محجوز بالفعل لهذا الطبيب، يرجى اختيار وقت آخر');
-      await loadTimeSlots('s');
-      restore();
-      return;
+    const raw = (err && err.message) ? String(err.message) : '';
+    if(isNetworkError(err)){
+      showBookingFailure('انقطع الاتصال بالإنترنت أثناء الحفظ', 'تحقق من الإنترنت، ثم ابحث عن المريض في قائمة الحجوزات قبل إعادة المحاولة كي لا يتكرر الحجز.');
+    }else if(err && (err.code==='23505' || raw.toLowerCase().includes('duplicate') || raw.includes('محجوز'))){
+      showBookingFailure('هذا الوقت محجوز لمريض آخر', 'اختر وقتًا آخر ثم اضغط «تأكيد الحجز».');
+      try{ await loadTimeSlots('s'); }catch(e){}
+    }else{
+      // رسائل القاعدة عربية وواضحة (إجازة الطبيب، يوم الجمعة...)، فنعرضها كما هي
+      showBookingFailure(/[\u0600-\u06FF]/.test(raw) ? raw : 'تعذر حفظ الحجز', /[\u0600-\u06FF]/.test(raw) ? 'عدّل البيانات ثم أعد المحاولة.' : ('تفاصيل الخطأ: ' + (raw || 'غير معروف')));
     }
-    showToast(err && err.message ? err.message : 'تعذر حفظ الحجز، حاول مجددًا');
   }
   finally{ restore(); }
+}
+/* ---- إبقاء الربط بين المريض وحجوزاته عند تعديل الرقم أو الاسم ----
+   الربط في هذا النظام يتم برقم الهاتف، فأي تصحيح للرقم في مكان واحد فقط كان يفصل المريض عن حجوزاته.
+   نحصر التحديث بنفس الطبيب ونفس اسم المريض، كي لا تتغير حجوزات فرد آخر من العائلة يشارك نفس الرقم. */
+async function syncPatientLinkAfterVisitEdit(before, fields){
+  const oldPhone = (before.phone||'').trim(), newPhone = (fields.phone||'').trim();
+  const oldName = (before.patientName||'').trim(), newName = (fields.patient_name||'').trim();
+  if((!oldPhone || oldPhone===newPhone) && (!oldName || oldName===newName)) return;
+  const doctorId = fields.doctor_id || before.doctorId;
+  try{
+    const {data: oldP} = await sb.from('patients').select('id,name,phone').eq('doctor_id', doctorId).eq('phone', oldPhone).eq('name', oldName).limit(1).maybeSingle();
+    if(!oldP) return; // لا يوجد سجل بالبيانات القديمة: لا شيء نصلحه
+    if(newPhone && newPhone !== oldPhone){
+      const {data: newP} = await sb.from('patients').select('id').eq('doctor_id', doctorId).eq('phone', newPhone).eq('name', newName||oldName).limit(1).maybeSingle();
+      if(newP) return; // الحجز صار مربوطًا بسجل آخر موجود أصلًا بالرقم الجديد
+    }
+    const pUpd = {};
+    if(newPhone && newPhone !== oldPhone) pUpd.phone = newPhone;
+    if(newName && newName !== oldName) pUpd.name = newName;
+    if(!Object.keys(pUpd).length) return;
+    const {error: pErr} = await sb.from('patients').update(pUpd).eq('id', oldP.id);
+    if(pErr) throw pErr;
+    const aUpd = {};
+    if(pUpd.phone) aUpd.phone = pUpd.phone;
+    if(pUpd.name) aUpd.patient_name = pUpd.name;
+    const {error: aErr} = await sb.from(apptTable()).update(aUpd).eq('doctor_id', doctorId).eq('phone', oldPhone).eq('patient_name', oldName);
+    if(aErr) throw aErr;
+    showToast('🔗 حُدّث سجل المريض وحجوزاته الأخرى بالبيانات الجديدة');
+  }catch(err){
+    console.error('syncPatientLinkAfterVisitEdit', err);
+    alert('⚠️ حُفظ تعديل الحجز، لكن تعذر تحديث سجل المريض بنفس الرقم أو الاسم.\nعدّل رقم المريض يدويًا من سجل المرضى كي تبقى زياراته مربوطة به.');
+  }
+}
+async function syncVisitsAfterPatientEdit(beforeP, row){
+  const oldPhone = (beforeP.phone||'').trim(), newPhone = (row.phone||'').trim();
+  const oldName = (beforeP.name||'').trim(), newName = (row.name||'').trim();
+  if((!oldPhone || oldPhone===newPhone) && (!oldName || oldName===newName)) return;
+  const aUpd = {};
+  if(newPhone && newPhone !== oldPhone) aUpd.phone = newPhone;
+  if(newName && newName !== oldName) aUpd.patient_name = newName;
+  if(!Object.keys(aUpd).length || !oldPhone) return;
+  try{
+    let q = sb.from(apptTable()).update(aUpd).eq('phone', oldPhone).eq('patient_name', oldName);
+    if(beforeP.doctorId) q = q.eq('doctor_id', beforeP.doctorId);
+    const {error} = await q;
+    if(error) throw error;
+  }catch(err){
+    console.error('syncVisitsAfterPatientEdit', err);
+    alert('⚠️ حُفظ سجل المريض، لكن تعذر تحديث رقمه أو اسمه في حجوزاته السابقة.\nقد لا تظهر زياراته القديمة في سجله الطبي حتى يُصحَّح ذلك.');
+  }
+}
+/* ---- تنبيه واضح عند فشل الحجز: صندوق أحمر داخل النموذج + نافذة تنبيه ---- */
+function showBookingFailure(title, detail){
+  const form = document.getElementById('secBookingForm');
+  let box = document.getElementById('bookingFailBox');
+  if(!box){
+    box = document.createElement('div');
+    box.id = 'bookingFailBox';
+    box.setAttribute('role','alert');
+    box.style.cssText = 'background:#FDECEC;border:2px solid #D93025;color:#8A1C14;border-radius:12px;padding:12px 14px;margin-bottom:14px;font-weight:700;line-height:1.8;';
+    form.insertBefore(box, form.firstChild);
+  }
+  box.innerHTML = '❌ لم يتم الحجز — ' + escapeHtml(title) + '<div style="font-weight:500;font-size:13px;">' + escapeHtml(detail||'') + '</div>';
+  box.style.display = 'block';
+  box.scrollIntoView({behavior:'smooth', block:'center'});
+  if(navigator.vibrate) navigator.vibrate([200,100,200]);
+  setTimeout(()=> alert('❌ لم يتم الحجز\n\n' + title + (detail ? '\n' + detail : '')), 50);
+}
+function hideBookingFailure(){
+  const box = document.getElementById('bookingFailBox');
+  if(box) box.style.display = 'none';
+}
+function showBookingPending(name, date, time){
+  const form = document.getElementById('secBookingForm');
+  let box = document.getElementById('bookingFailBox');
+  if(!box){
+    box = document.createElement('div'); box.id = 'bookingFailBox'; box.setAttribute('role','alert');
+    form.insertBefore(box, form.firstChild);
+  }
+  box.style.cssText = 'background:#FFF6E0;border:2px solid #E0A100;color:#6B4E00;border-radius:12px;padding:12px 14px;margin-bottom:14px;font-weight:700;line-height:1.8;display:block;';
+  box.innerHTML = '⏳ الحجز محفوظ على هذا الجهاز ولم يُرسل بعد — ' + escapeHtml(name) + ' ' + escapeHtml(date) + ' ' + escapeHtml(String(time).slice(0,5))
+    + '<div style="font-weight:500;font-size:13px;">لا يوجد اتصال بالإنترنت. سيُرسل تلقائيًا عند عودة الاتصال، وإن رفضه النظام (مثلًا الوقت محجوز) ستظهر لك رسالة واضحة. لا تُغلق الموقع حتى يعود الإنترنت.</div>';
+  box.scrollIntoView({behavior:'smooth', block:'center'});
+  showToast('⏳ حُفظ الحجز على الجهاز بانتظار الإنترنت');
+}
+
+/* ---- قائمة ما رفضه النظام عند الإرسال بعد عودة الإنترنت: تبقى ظاهرة حتى يضغط المستخدم "فهمت" ---- */
+function renderFailedSyncList(list){
+  let el = document.getElementById('failedSyncBox');
+  if(!list || !list.length){ if(el) el.remove(); return; }
+  if(!el){
+    el = document.createElement('div'); el.id = 'failedSyncBox'; el.setAttribute('role','alert');
+    el.style.cssText = 'position:fixed;left:12px;right:12px;bottom:12px;z-index:9999;background:#FDECEC;border:2px solid #D93025;color:#8A1C14;border-radius:14px;padding:14px 16px;box-shadow:0 10px 30px rgba(0,0,0,.25);max-height:55vh;overflow:auto;line-height:1.8;';
+    document.body.appendChild(el);
+  }
+  el.innerHTML = '<div style="font-weight:900;font-size:15px;margin-bottom:6px;">❌ لم يُحفظ ما يلي بعد عودة الإنترنت — يرجى إعادة إدخاله</div>'
+    + list.map(f=>`<div style="border-top:1px solid #F3B8B3;padding:6px 0;"><b>${escapeHtml(f.label||'')}</b><div style="font-size:13px;">السبب: ${escapeHtml(f.reason||'')}</div></div>`).join('')
+    + '<button class="btn btn-sm" style="margin-top:8px;background:#D93025;color:#fff;" onclick="clearFailedSync()">فهمت، أخفِ القائمة</button>';
+}
+function clearFailedSync(){
+  if(navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage({type:'sw-clear-failed'});
+  renderFailedSyncList([]);
+}
+// نرسل للمزامنة رمز الدخول الحالي، لأن الطلبات المحفوظة تحمل رمزًا قد تنتهي صلاحيته
+let _lastTokenSync = 0;
+async function requestSwSync(fromTokenRequest){
+  if(!(navigator.serviceWorker && navigator.serviceWorker.controller) || !navigator.onLine) return;
+  // طلب الرمز من ملف sw.js يُلبّى مرة كل 30 ثانية على الأكثر، كي لا تتكرر المحاولة بلا توقف
+  if(fromTokenRequest && Date.now() - _lastTokenSync < 30000) return;
+  let token = null;
+  try{ const {data:{session}} = await sb.auth.getSession(); token = session ? session.access_token : null; }catch(e){}
+  if(!token){
+    if(pendingSyncCount) showToast('⚠️ سجّل الدخول كي تُرسل الحجوزات المحفوظة على الجهاز');
+    return;
+  }
+  _lastTokenSync = Date.now();
+  navigator.serviceWorker.controller.postMessage({type:'sw-try-sync', token});
 }
 
 /* ---- عرض قائمة الحجوزات (السكرتير) — ترتيب حسب أسبقية وقت الحجز الفعلي ---- */
@@ -3331,9 +3468,12 @@ async function savePatientForm(e){
     address: document.getElementById('pm_address').value.trim(),
     pmh: document.getElementById('pm_medicalInfo').value.trim()
   };
+  const beforeP = id ? patients.find(x=>x.id===id) : null;
   try{
     if(id){ const {error} = await sb.from('patients').update(row).eq('id', id); if(error) throw error; }
     else{ const {error} = await sb.from('patients').insert({...row, doctor_id: myDoctorId}); if(error) throw error; }
+    // تغيّر رقم المريض أو اسمه: نحدّث حجوزاته القديمة بنفس التعديل كي يبقى سجله الطبي مربوطًا بها
+    if(beforeP) await syncVisitsAfterPatientEdit(beforeP, row);
     closeModal('patientModal');
     await loadData();
     renderDocPatients();
@@ -3557,9 +3697,12 @@ async function saveVisitForm(e){
     const chosenDoctor = document.getElementById('vm_doctorId').value;
     if(chosenDoctor) fields.doctor_id = chosenDoctor;
   }
+  const before = findAppt(id);
   try{
     const {error} = await sb.from(apptTable()).update(fields).eq('id', id);
     if(error) throw error;
+    // إذا تغيّر رقم الهاتف أو الاسم في الحجز، نحدّث سجل المريض وحجوزاته الأخرى كي لا ينقطع الربط
+    if(before) await syncPatientLinkAfterVisitEdit(before, fields);
     closeModal('visitModal');
     await loadData();
     renderSecAppointments(); renderTodayAppointments(); refreshSecHoursIfActive(); renderDebts('doc');

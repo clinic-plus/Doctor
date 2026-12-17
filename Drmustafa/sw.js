@@ -12,11 +12,12 @@
    السجل الجديد يظهر بالواجهة فقط بعد اكتمال المزامنة وإعادة التحميل.
    ===================================================================== */
 
-const SW_VERSION   = 'clinic-v4';
+const SW_VERSION   = 'clinic-v6';
 const SHELL_CACHE   = SW_VERSION + '-shell';
 const RUNTIME_CACHE  = SW_VERSION + '-runtime';
 const DB_NAME     = 'clinic-offline-queue';
 const STORE_NAME   = 'pending-requests';
+const FAILED_STORE = 'failed-requests';   // ما رفضه الخادم عند المزامنة، يبقى حتى يطّلع عليه المستخدم
 /* أقصى عدد لنتائج القراءة المحفوظة بالكاش: الاستعلامات الجديدة (السجل الطبي، الدخل حسب الفترة...)
    لكل منها رابط مختلف، فبدون حد يكبر الكاش دون توقف. الأقدم يُحذف أولًا. */
 const MAX_RUNTIME_ENTRIES = 80;
@@ -34,11 +35,14 @@ const SHELL_URLS = [
 /* ===================== IndexedDB: طابور الطلبات المعلّقة ===================== */
 function openQueueDb(){
   return new Promise((resolve, reject)=>{
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(DB_NAME, 2);
     req.onupgradeneeded = () => {
       const db = req.result;
       if(!db.objectStoreNames.contains(STORE_NAME)){
         db.createObjectStore(STORE_NAME, {keyPath:'id', autoIncrement:true});
+      }
+      if(!db.objectStoreNames.contains(FAILED_STORE)){
+        db.createObjectStore(FAILED_STORE, {keyPath:'id', autoIncrement:true});
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -68,6 +72,33 @@ async function queueDelete(id){
   return new Promise((resolve, reject)=>{
     const tx = db.transaction(STORE_NAME, 'readwrite');
     tx.objectStore(STORE_NAME).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror  = () => reject(tx.error);
+  });
+}
+async function storeAll(store){
+  const db = await openQueueDb();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(store, 'readonly');
+    const req = tx.objectStore(store).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror  = () => reject(req.error);
+  });
+}
+async function storeAdd(store, entry){
+  const db = await openQueueDb();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(store, 'readwrite');
+    tx.objectStore(store).add(entry);
+    tx.oncomplete = () => resolve();
+    tx.onerror  = () => reject(tx.error);
+  });
+}
+async function storeClear(store){
+  const db = await openQueueDb();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction(store, 'readwrite');
+    tx.objectStore(store).clear();
     tx.oncomplete = () => resolve();
     tx.onerror  = () => reject(tx.error);
   });
@@ -163,25 +194,52 @@ async function handleMutatingRequest(req){
     const res = await fetch(req.clone());
     return res;
   }catch(err){
+    // حجوزات الزوار من الموقع العام لا تُخزَّن: الزائر قد يغادر ولا يرى نتيجة الإرسال لاحقًا،
+    // فيظهر له خطأ الاتصال مباشرة. أما الطاقم فتُخزَّن طلباته وتُرسل عند عودة الإنترنت.
+    // دوال القاعدة (rpc) تُرسل بطريقة POST حتى لو كانت قراءة فقط (مثل جلب الأوقات المتاحة)،
+    // فلا نخزّن منها إلا دالة حجز الطاقم. الباقي يُرجع خطأ الاتصال كما هو.
+    const path = new URL(req.url).pathname;
+    if(path.includes('/rpc/') && !path.endsWith('/rpc/staff_book_appointment')) throw err;
     // فشل الاتصال (وليس خطأ من الخادم) => خزّن الطلب بالطابور
     const body = ['GET','HEAD'].includes(req.method) ? null : await req.clone().text();
     const headers = {};
     req.headers.forEach((v,k)=>{ headers[k]=v; });
+    const isBooking = new URL(req.url).pathname.endsWith('/rpc/staff_book_appointment');
     await queueAdd({
       url: req.url,
       method: req.method,
       headers,
       body,
+      label: describeRequest(req.url, req.method, body),
+      isBooking,
       queuedAt: Date.now()
     });
     scheduleBackgroundSync();
     await notifyClients('sw-queued', {count: await queueCount()});
-    // استجابة "نجاح مؤقت" حتى لا يتوقف كود الصفحة عند خطأ شبكة
-    return new Response(JSON.stringify([]), {
+    // استجابة مؤقتة حتى لا يتوقف كود الصفحة. للحجز نُرجع علامة "queued" كي تُظهر الصفحة
+    // "محفوظ على الجهاز بانتظار الإرسال" وليس "تم الحجز"
+    return new Response(JSON.stringify(isBooking ? [{queued:true}] : []), {
       status: 200,
       headers: {'Content-Type':'application/json', 'X-Offline-Queued':'1'}
     });
   }
+}
+
+// وصف مفهوم للطلب يظهر للمستخدم إن فشل إرساله لاحقًا
+function describeRequest(url, method, body){
+  try{
+    const path = new URL(url).pathname;
+    if(path.endsWith('/rpc/staff_book_appointment')){
+      const b = JSON.parse(body||'{}');
+      return 'حجز ' + (b.p_name||'مريض') + ' — ' + (b.p_appt_date||'') + ' الساعة ' + String(b.p_appt_time||'').slice(0,5);
+    }
+    const table = path.split('/').pop();
+    const names = {appointments:'حجز/كشف', appointments_sec:'حجز', patients:'سجل مريض', medications:'دواء'};
+    const verbs = {POST:'إضافة', PATCH:'تعديل', PUT:'تعديل', DELETE:'حذف'};
+    let who = '';
+    try{ const b = JSON.parse(body||'{}'); who = b.patient_name || b.name || ''; }catch(e){}
+    return (verbs[method]||'تعديل') + ' ' + (names[table]||table) + (who ? ' — ' + who : '');
+  }catch(e){ return 'تعديل محفوظ محليًا'; }
 }
 
 async function handleShellRequest(req){
@@ -217,32 +275,59 @@ self.addEventListener('sync', event => {
 // ونستقبل رسالة يدوية من الصفحة تطلب المزامنة فورًا.
 self.addEventListener('online', () => trySyncQueue());
 self.addEventListener('message', event => {
-  if(event.data && event.data.type === 'sw-try-sync') trySyncQueue();
+  const d = event.data || {};
+  if(d.type === 'sw-try-sync') trySyncQueue(d.token);
+  else if(d.type === 'sw-get-failed'){
+    storeAll(FAILED_STORE).then(list => event.source && event.source.postMessage({type:'sw-failed-list', list}));
+  }else if(d.type === 'sw-clear-failed'){
+    storeClear(FAILED_STORE).then(()=> notifyClients('sw-failed-list', {list: []}));
+  }
 });
 
 let isSyncing = false;
-async function trySyncQueue(){
+async function trySyncQueue(freshToken){
   if(isSyncing) return;
   isSyncing = true;
   try{
     let items = await queueGetAll();
     if(!items.length) return;
     items.sort((a,b)=> a.queuedAt - b.queuedAt);
-    let syncedCount = 0, failed = false;
+    let syncedCount = 0, rejectedCount = 0, failed = false;
     for(const item of items){
       try{
+        const headers = Object.assign({}, item.headers||{});
+        // الطلب المخزَّن يحمل رمز دخول قديم قد تنتهي صلاحيته (ساعة)، فنستبدله بالرمز الحالي إن أرسلته الصفحة
+        if(freshToken){ delete headers['authorization']; headers['Authorization'] = 'Bearer ' + freshToken; }
         const res = await fetch(item.url, {
-          method: item.headers ? item.method : item.method,
-          headers: item.headers,
+          method: item.method,
+          headers,
           body: item.body
         });
+        if(res.status === 401){
+          // انتهت صلاحية الدخول: نُبقي الطلب ونطلب من الصفحة رمزًا جديدًا ثم نعيد المحاولة
+          failed = true;
+          await notifyClients('sw-need-token', {});
+          break;
+        }
         if(!res.ok && res.status >= 500){
           // خطأ خادم مؤقت: أوقف وحاول لاحقًا، أبقِ الطلب بالطابور
           failed = true;
           break;
         }
+        if(!res.ok){
+          // رفض نهائي من الخادم (وقت محجوز، إجازة، صلاحيات...): لا نحذفه بصمت.
+          // نحفظه في قائمة المرفوض كي يراه المستخدم حتى لو كانت الصفحة مغلقة لحظة الإرسال
+          let detail = '';
+          try{ const j = await res.clone().json(); detail = j.message || j.hint || j.details || ''; }catch(e){}
+          const fail = {label: item.label || 'تعديل محفوظ محليًا', reason: detail || ('رمز الخطأ ' + res.status), isBooking: !!item.isBooking, at: Date.now()};
+          await storeAdd(FAILED_STORE, fail);
+          await notifyClients('sw-sync-failed', fail);
+          rejectedCount++;
+        }else{
+          syncedCount++;
+          if(item.isBooking) await notifyClients('sw-sync-booked', {label: item.label});
+        }
         await queueDelete(item.id);
-        syncedCount++;
       }catch(err){
         // ما زلنا دون إنترنت: أوقف المحاولة وانتظر الحدث التالي
         failed = true;
@@ -254,7 +339,7 @@ async function trySyncQueue(){
     }
     const remaining = await queueCount();
     if(remaining === 0){
-      await notifyClients('sw-sync-complete', {});
+      await notifyClients('sw-sync-complete', {rejected: rejectedCount});
     }else{
       await notifyClients('sw-queued', {count: remaining});
       if(!failed) scheduleBackgroundSync();
