@@ -287,7 +287,6 @@ label{display:block;font-size:12px;color:var(--mut);margin:9px 0 3px;font-weight
       <input id="q" placeholder="🔍 بحث بالاسم أو الهاتف..." style="margin-top:8px">
       <div class="mut" id="dayInfo" style="margin-top:6px"></div>
     </div>
-    <div id="pend"></div>
     <div id="err"></div>
     <div id="list"></div>
   </section>
@@ -696,12 +695,10 @@ async function loadStatus() {
     if (s.length) {
       defaultFee = s[0].default_fee || defaultFee;
       const age = (Date.now() - new Date(s[0].last_seen).getTime()) / 1000;
-      devOnline = age < 25;
+      devOnline = age < 9;
     } else devOnline = false;
   } catch (e) { devOnline = false; }
   if (devHook) devHook();
-  $("dev").className = "dev " + (devOnline ? "on" : "off");
-  $("dev").textContent = devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 جهاز الطبيب غير متصل — الطلبات تنتظر";
   renderPend();
 }
 
@@ -765,9 +762,11 @@ async function send(kind, appt, payload, label) {
     pending[id] = {label, appt}; await loadPending(); render(); setTimeout(pollCmds, 600);
   } catch (e) { $("err").innerHTML = `<div class="msg e">تعذّر الإرسال: ${esc(e.message)}</div>`; }
 }
+// عدد الطلبات المنتظرة يظهر بالشريط العلوي بجانب حالة جهاز الطبيب (لا يوجد شريط منفصل)
 function renderPend() {
   const n = new Set([...pendCmds.map(c => c.id), ...Object.keys(pending)]).size;
-  $("pend").innerHTML = n ? `<div class="msg w">⏳ ${n} طلب بانتظار التنفيذ على جهاز الطبيب${devOnline ? "" : " — الجهاز غير متصل حاليًا، وسيُنفَّذ أول ما يفتح"}</div>` : "";
+  $("dev").className = "dev " + (devOnline ? "on" : "off");
+  $("dev").textContent = (devOnline ? "🟢 جهاز الطبيب متصل" : "🔴 جهاز الطبيب غير متصل") + (!devOnline || n ? " — الطلبات تنتظر" : "") + (n ? " " + n : "");
 }
 let polling = false;
 async function pollCmds() {
@@ -778,7 +777,7 @@ async function pollCmds() {
     let any = false;
     for (const r of rows) if (r.done_at) {
       const p = pending[r.id]; if (!p) continue; delete pending[r.id]; any = true;
-      $("err").innerHTML = r.ok ? `<div class="msg s">✅ ${esc(p.label)}</div>` : `<div class="msg e">❌ ${esc(p.label)}: ${esc(r.message || "فشل")}</div>`;
+      $("err").innerHTML = r.ok ? "" : `<div class="msg e">❌ ${esc(p.label)}: ${esc(r.message || "فشل")}</div>`;
       setTimeout(() => { if (!Object.keys(pending).length) $("err").innerHTML = ""; }, 5000);
     }
     if (any) { await loadPending(); await loadDay(); }
@@ -814,7 +813,7 @@ async function cancelPending(c) {
   try {
     const r = await api("DELETE", `gy_commands?appt_id=eq.${encodeURIComponent(c.appt_id)}&done_at=is.null`, null, "return=representation");
     delete pending[c.id];
-    $("err").innerHTML = r && r.length ? '<div class="msg s">✅ أُلغي الحجز قبل استلام الطبيب</div>' : '<div class="msg w">استلمه الطبيب قبل لحظات — ألغِه من بطاقته بعد ظهورها</div>';
+    $("err").innerHTML = r && r.length ? "" : '<div class="msg w">استلمه الطبيب قبل لحظات — ألغِه من بطاقته بعد ظهورها</div>';
     setTimeout(() => { if (!Object.keys(pending).length) $("err").innerHTML = ""; }, 5000);
     await loadPending(); await loadDay();
   } catch (e) { $("err").innerHTML = `<div class="msg e">تعذّر الإلغاء: ${esc(e.message)}</div>`; }
@@ -1056,7 +1055,7 @@ async function shrink(f) {
   $("hRef").onclick = async () => { const b = $("hRef"); if (b.disabled) return; b.disabled = true; b.textContent = "⏳"; try { await refreshAll(); } catch (e) {} b.textContent = "🔄 تحديث"; b.disabled = false; };
   $("day").value = day;
   refreshAll();
-  timers = [setInterval(() => { if (!modalOpen) refreshAll(); else loadStatus(); }, 4000), setInterval(pollCmds, 1000)];
+  timers = [setInterval(() => { if (!modalOpen) refreshAll(); }, 4000), setInterval(loadStatus, 2000), setInterval(pollCmds, 1000)];
   return () => timers.forEach(clearInterval);
 }
 
